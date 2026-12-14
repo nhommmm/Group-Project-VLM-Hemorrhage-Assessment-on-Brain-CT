@@ -9,59 +9,220 @@ import json
 from pathlib import Path
 import sys
 import time
+from typing import TYPE_CHECKING
 import zipfile
 
-import nibabel as nib
 import numpy as np
-from scipy.ndimage import zoom
-import torch
-from monai.networks.nets import SegResNetDS
-from tqdm.auto import tqdm
+
+if TYPE_CHECKING:
+    import torch
 
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 
-from evaluate_block3 import (  # noqa: E402
-    CaseEvalRecord,
-    evaluate_cohort,
-    find_best_f1_threshold,
-)
-from postproc_and_metrics import (  # noqa: E402
-    CLS_LABEL_NAMES,
-    CLS_TO_SEG_IDX,
-    SEG_CLASS_NAMES,
-    aggregate_z_scores,
-    claim_edh_sdh_cc_majority_voting,
-    claim_whole_class_min_voxel_filter,
-    compose_6cls_mask,
-    spatial_lp_norm,
-    spatial_topk_mean,
-)
-from consistency_check import SUBTYPES  # noqa: E402
-from run_step3a_diagnostics import (  # noqa: E402
-    DEFAULT_RAW_BHSD,
-    P1_ZIP,
-    P2_ZIP,
-    OfficialStage1ResNet34,
-    SeuTaoSequenceModel,
-    _extract_dir_a_mask_prob,
-    _hu_to_3window_uint8,
-    infer_classification_case,
-    load_split_manifest,
-    preprocess_nifti_case,
-)
+CLS_LABEL_NAMES: tuple[str, ...] = ("Any_ICH", "EDH", "SDH", "SAH", "IPH", "IVH")
+CLS_TO_SEG_IDX: dict[int, int] = {1: 1, 2: 5, 3: 4, 4: 2, 5: 3}
 
 BLOCK3_ROOT = Path(__file__).resolve().parents[2]
 NB_VAL_MANIFEST = BLOCK3_ROOT / "manifests" / "splits" / "nb_val_manifest.csv"
 DEFAULT_OUT = BLOCK3_ROOT / "results" / "step3b1_baseline_val_plus_nb80.json"
 
+PREDS_NPZ_REQUIRED_KEYS: tuple[str, ...] = (
+    "label_names",
+    "case_ids",
+    "is_nb80",
+    "voxel_volume_ml",
+    "spacing_mm",
+    "case_slice_ptr",
+    "y_case",
+    "y_slice",
+    "cls_case_prob",
+    "cls_slice_prob",
+    "cls_case_logits",
+    "cls_slice_logits",
+    "cls_s1_slice_logits",
+    "cls_s2_slice_logits",
+    "dir_a_case_prob",
+    "dir_a_slice_prob",
+    "dir_a_lp256_case_prob",
+    "dir_a_lp256_slice_prob",
+    "dir_a_top20_case_prob",
+    "dir_a_top20_slice_prob",
+    "seg_case_voxels",
+    "seg_slice_voxels",
+    "seg_vote_case_voxels",
+    "seg_vote_slice_voxels",
+    "seg_slice_max_prob",
+)
+
+
+def prob_to_logit(probs: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Convert probabilities in [0, 1] to safe finite log-odds float32 logits."""
+    p = np.clip(np.asarray(probs, dtype=np.float64), eps, 1.0 - eps)
+    return np.log(p / (1.0 - p)).astype(np.float32)
+
+
+def count_mask_voxels_by_class(mask_zyx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Count per-case (6,) and per-slice (Z, 6) mask voxels in canonical CLS_LABEL_NAMES order."""
+    m = np.asarray(mask_zyx, dtype=np.uint8)
+    if m.ndim != 3:
+        raise ValueError(f"Expected 3D mask (Z, H, W), got shape {m.shape}")
+    z_len = int(m.shape[0])
+    slice_vox = np.zeros((z_len, len(CLS_LABEL_NAMES)), dtype=np.int64)
+    slice_vox[:, 0] = np.count_nonzero(m > 0, axis=(1, 2))
+    for cls_col, seg_idx in CLS_TO_SEG_IDX.items():
+        slice_vox[:, cls_col] = np.count_nonzero(m == seg_idx, axis=(1, 2))
+    case_vox = np.sum(slice_vox, axis=0, dtype=np.int64)
+    return case_vox, slice_vox
+
+
+def save_val_nb80_predictions_npz(out_path: Path | str, pred_records: list[dict]) -> Path:
+    """Serialize per-case and per-slice Val+NB80 predictions to a compressed .npz bundle (pure NumPy)."""
+    if not pred_records:
+        raise ValueError("Cannot save empty prediction record list.")
+
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    n_cases = len(pred_records)
+    case_ids = np.asarray([str(r["case_id"]) for r in pred_records])
+    is_nb80 = np.asarray([bool(r["is_nb80"]) for r in pred_records], dtype=bool)
+    voxel_volume_ml = np.asarray([float(r["voxel_volume_ml"]) for r in pred_records], dtype=np.float64)
+    spacing_mm = np.asarray([tuple(r["spacing_mm"]) for r in pred_records], dtype=np.float64)
+
+    ptr = np.zeros(n_cases + 1, dtype=np.int64)
+    for idx, rec in enumerate(pred_records):
+        z_len = int(np.asarray(rec["y_slice"]).shape[0])
+        ptr[idx + 1] = ptr[idx] + z_len
+
+    payload = {
+        "label_names": np.asarray(CLS_LABEL_NAMES),
+        "case_ids": case_ids,
+        "is_nb80": is_nb80,
+        "voxel_volume_ml": voxel_volume_ml,
+        "spacing_mm": spacing_mm,
+        "case_slice_ptr": ptr,
+        "y_case": np.stack([np.asarray(r["y_case"], dtype=np.int8) for r in pred_records], axis=0),
+        "y_slice": np.concatenate([np.asarray(r["y_slice"], dtype=np.int8) for r in pred_records], axis=0),
+        "cls_case_prob": np.stack([np.asarray(r["cls_case_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "cls_slice_prob": np.concatenate([np.asarray(r["cls_slice_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "cls_case_logits": np.stack([np.asarray(r["cls_case_logits"], dtype=np.float32) for r in pred_records], axis=0),
+        "cls_slice_logits": np.concatenate([np.asarray(r["cls_slice_logits"], dtype=np.float32) for r in pred_records], axis=0),
+        "cls_s1_slice_logits": np.concatenate([np.asarray(r["cls_s1_slice_logits"], dtype=np.float32) for r in pred_records], axis=0),
+        "cls_s2_slice_logits": np.concatenate([np.asarray(r["cls_s2_slice_logits"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_case_prob": np.stack([np.asarray(r["dir_a_case_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_slice_prob": np.concatenate([np.asarray(r["dir_a_slice_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_lp256_case_prob": np.stack([np.asarray(r["dir_a_lp256_case_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_lp256_slice_prob": np.concatenate([np.asarray(r["dir_a_lp256_slice_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_top20_case_prob": np.stack([np.asarray(r["dir_a_top20_case_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "dir_a_top20_slice_prob": np.concatenate([np.asarray(r["dir_a_top20_slice_prob"], dtype=np.float32) for r in pred_records], axis=0),
+        "seg_case_voxels": np.stack([np.asarray(r["seg_case_voxels"], dtype=np.int64) for r in pred_records], axis=0),
+        "seg_slice_voxels": np.concatenate([np.asarray(r["seg_slice_voxels"], dtype=np.int64) for r in pred_records], axis=0),
+        "seg_vote_case_voxels": np.stack([np.asarray(r["seg_vote_case_voxels"], dtype=np.int64) for r in pred_records], axis=0),
+        "seg_vote_slice_voxels": np.concatenate([np.asarray(r["seg_vote_slice_voxels"], dtype=np.int64) for r in pred_records], axis=0),
+        "seg_slice_max_prob": np.concatenate([np.asarray(r["seg_slice_max_prob"], dtype=np.float32) for r in pred_records], axis=0),
+    }
+
+    total_slices = int(ptr[-1])
+    for key in ("y_slice", "cls_slice_prob", "cls_slice_logits", "cls_s1_slice_logits", "cls_s2_slice_logits", "dir_a_slice_prob", "dir_a_lp256_slice_prob", "dir_a_top20_slice_prob", "seg_slice_voxels", "seg_vote_slice_voxels", "seg_slice_max_prob"):
+        if payload[key].shape != (total_slices, 6):
+            raise ValueError(f"Expected {key} shape {(total_slices, 6)}, got {payload[key].shape}")
+    for key in ("y_case", "cls_case_prob", "cls_case_logits", "dir_a_case_prob", "dir_a_lp256_case_prob", "dir_a_top20_case_prob", "seg_case_voxels", "seg_vote_case_voxels"):
+        if payload[key].shape != (n_cases, 6):
+            raise ValueError(f"Expected {key} shape {(n_cases, 6)}, got {payload[key].shape}")
+
+    np.savez_compressed(dest, **payload)
+    return dest
+
+
+def load_val_nb80_predictions_npz(npz_path: Path | str) -> dict[str, np.ndarray]:
+    """Load and validate a Val+NB80 prediction .npz bundle into plain NumPy arrays."""
+    with np.load(Path(npz_path), allow_pickle=False) as data:
+        missing = [k for k in PREDS_NPZ_REQUIRED_KEYS if k not in data.files]
+        if missing:
+            raise KeyError(f"Missing required keys in {npz_path}: {missing}")
+        return {k: data[k] for k in data.files}
+
 
 def _restore_mask_hw(mask_512: np.ndarray, target_hw: tuple[int, int]) -> np.ndarray:
     if mask_512.shape[1:] == target_hw:
         return mask_512
+    from scipy.ndimage import zoom
+
     factors = (target_hw[0] / mask_512.shape[1], target_hw[1] / mask_512.shape[2])
     slices = [zoom(mask_512[z], factors, order=0).astype(np.uint8) for z in range(mask_512.shape[0])]
     return np.clip(np.stack(slices, axis=0), 0, 5).astype(np.uint8)
+
+
+def _infer_cls_with_logits(
+    s1_model: torch.nn.Module,
+    s2_model: torch.nn.Module,
+    x_9ch_u8: np.ndarray,
+    device: torch.device,
+    batch_size: int,
+    selected_mode: str,
+    selected_agg: str,
+    img_mean: torch.Tensor,
+    img_std: torch.Tensor,
+) -> dict:
+    """Run Part 1 (Stage 1 2x TTA + Stage 2 Seq) returning exact probabilities and raw logits."""
+    import torch
+    from postproc_and_metrics import aggregate_z_scores
+
+    x_tensor = torch.from_numpy(x_9ch_u8)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    feats_list, probs_list, s1_logits_list = [], [], []
+    with torch.no_grad():
+        for start in range(0, x_tensor.shape[0], batch_size):
+            b_u8 = x_tensor[start : start + batch_size].to(device, non_blocking=True)
+            b_x = (b_u8.float().div_(255.0) - img_mean) / img_std
+            b_flip = torch.flip(b_x, dims=[-1])
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                l1, f1 = s1_model(b_x)
+                l2, f2 = s1_model(b_flip)
+                probs = 0.5 * (torch.sigmoid(l1) + torch.sigmoid(l2))
+                feats = 0.5 * (f1 + f2)
+            probs_list.append(probs.float())
+            feats_list.append(feats.float())
+            s1_logits_list.append(0.5 * (l1.float() + l2.float()))
+
+        s1_probs = torch.cat(probs_list, dim=0)
+        s1_feats = torch.cat(feats_list, dim=0)
+        s1_logits_np = torch.cat(s1_logits_list, dim=0).cpu().numpy().astype(np.float32)
+
+        if selected_mode == "stage1":
+            p_use = s1_probs.cpu().numpy()
+            s2_logits_np = np.full_like(s1_logits_np, np.nan, dtype=np.float32)
+            sl_logits_np = s1_logits_np
+        else:
+            z_len = s1_feats.shape[0]
+            rel_z = torch.linspace(0.0, 1.0, z_len, device=device).view(1, z_len, 1)
+            out_logits, _ = s2_model(s1_feats.unsqueeze(0), s1_probs.unsqueeze(0), rel_z)
+            s2_logits_np = out_logits.squeeze(0).float().cpu().numpy().astype(np.float32)
+            s2_probs = torch.sigmoid(out_logits).squeeze(0)
+            if selected_mode == "stage2":
+                p_use = s2_probs.cpu().numpy()
+                sl_logits_np = s2_logits_np
+            else:
+                p_use = (0.5 * (s1_probs + s2_probs)).cpu().numpy()
+                sl_logits_np = prob_to_logit(p_use)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elapsed = time.perf_counter() - t0
+    case_p = aggregate_z_scores(p_use, mode=selected_agg)
+    return {
+        "slice_prob": p_use,
+        "case_prob": case_p,
+        "slice_logits": sl_logits_np,
+        "case_logits": prob_to_logit(case_p),
+        "s1_slice_logits": s1_logits_np,
+        "s2_slice_logits": s2_logits_np,
+        "latency_s": elapsed,
+    }
 
 
 def _infer_seg_fast_dir_a(
@@ -71,14 +232,17 @@ def _infer_seg_fast_dir_a(
     batch_size: int,
     verify_first_slice: bool = False,
 ) -> dict:
-    """Run 2x TTA SegResNetDS and compute Direction A L_256 / top20 directly on device."""
+    """Run 2x TTA SegResNetDS and compute Direction A L_256 / top20 / max_prob directly on device."""
+    import torch
+    from postproc_and_metrics import spatial_lp_norm, spatial_topk_mean
+
     x_tensor = torch.from_numpy(x_9ch_u8)
     if device.type == "cuda":
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
     ich_list, best_sub_list, probs_6cls_list = [], [], []
-    lp_chunks, top20_chunks = [], []
+    lp_chunks, top20_chunks, max_chunks = [], [], []
     seg_order = [CLS_TO_SEG_IDX[c] for c in range(1, 6)]
 
     with torch.no_grad():
@@ -102,7 +266,7 @@ def _infer_seg_fast_dir_a(
             best_sub_list.append((1 + torch.argmax(probs[:, 1:], dim=1)).to(torch.uint8).cpu().numpy())
             probs_6cls_list.append(probs.half().cpu().numpy())
 
-            # Vectorized float64 L_256 and top-20 over (B, 6, H*W) in Cls canonical order.
+            # Vectorized float64 L_256, top-20, and pre-threshold max prob over (B, 6, H*W) in Cls canonical order.
             cls_ch = torch.cat([any_ich.unsqueeze(1), probs[:, seg_order]], dim=1).to(torch.float64)
             flat = cls_ch.flatten(2)
             m = flat.amax(dim=-1)
@@ -115,6 +279,7 @@ def _infer_seg_fast_dir_a(
             top20 = torch.topk(flat, k=min(20, flat.shape[-1]), dim=-1).values.mean(dim=-1)
             lp_np = lp.cpu().numpy()
             top20_np = top20.cpu().numpy()
+            max_np = m.cpu().numpy().astype(np.float32)
 
             if verify_first_slice and b_idx == 0:
                 p0_cpu = probs[0].float().cpu().numpy()
@@ -128,6 +293,7 @@ def _infer_seg_fast_dir_a(
 
             lp_chunks.append(lp_np)
             top20_chunks.append(top20_np)
+            max_chunks.append(max_np)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -137,12 +303,17 @@ def _infer_seg_fast_dir_a(
         "probs_6cls_fp16": np.concatenate(probs_6cls_list, axis=0),
         "slice_lp256": np.concatenate(lp_chunks, axis=0),
         "slice_top20": np.concatenate(top20_chunks, axis=0),
+        "slice_max_prob": np.concatenate(max_chunks, axis=0),
         "latency_s": time.perf_counter() - t0,
     }
 
 
 def _preprocess_normal_nifti(nii_path: Path, cid: str, target_hw: tuple[int, int] = (512, 512)) -> dict:
     """Load an LAS normal CT volume and build 2.5D uint8 stacks + empty ground-truth labels."""
+    import nibabel as nib
+    from scipy.ndimage import zoom
+    from run_step3a_diagnostics import _hu_to_3window_uint8
+
     img_nii = nib.load(str(nii_path))
     ax = "".join(nib.aff2axcodes(img_nii.affine))
     if ax != "LAS":
@@ -184,11 +355,43 @@ def _preprocess_normal_nifti(nii_path: Path, cid: str, target_hw: tuple[int, int
 
 
 def main() -> int:
+    import nibabel as nib
+    import torch
+    from monai.networks.nets import SegResNetDS
+    from tqdm.auto import tqdm
+
+    from consistency_check import SUBTYPES
+    from evaluate_block3 import CaseEvalRecord, evaluate_cohort, find_best_f1_threshold
+    from postproc_and_metrics import (
+        SEG_CLASS_NAMES,
+        aggregate_z_scores,
+        claim_edh_sdh_cc_majority_voting,
+        claim_whole_class_min_voxel_filter,
+        compose_6cls_mask,
+    )
+    from run_step3a_diagnostics import (
+        DEFAULT_RAW_BHSD,
+        P1_ZIP,
+        P2_ZIP,
+        OfficialStage1ResNet34,
+        SeuTaoSequenceModel,
+        _extract_dir_a_mask_prob,
+        infer_classification_case,
+        load_split_manifest,
+        preprocess_nifti_case,
+    )
+
     parser = argparse.ArgumentParser(description="Evaluate baseline & Direction A on Val + NB80.")
     parser.add_argument("--raw-bhsd-dir", type=Path, default=DEFAULT_RAW_BHSD)
     parser.add_argument("--nb-manifest", type=Path, default=NB_VAL_MANIFEST)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument(
+        "--save-preds",
+        type=Path,
+        default=None,
+        help="Optional path to save full per-case/per-slice Val+NB80 predictions (.npz); OFF by default.",
+    )
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -242,6 +445,7 @@ def main() -> int:
 
     baseline_records: list[CaseEvalRecord] = []
     dir_a_raw: list[dict] = []
+    saved_pred_records: list[dict] = []
     nb_postproc_fp = {
         "th040_cc0": [],
         "th040_cc20_baseline": [],
@@ -263,9 +467,16 @@ def main() -> int:
             cid = row["case_id"]
             c_data = _preprocess_normal_nifti(BLOCK3_ROOT / row["rel_image_path"], cid)
 
-        p_sl, p_ca, cls_t = infer_classification_case(
-            s1_model, s2_model, c_data["x_9ch_u8"], device, args.batch_size, sel_mode, sel_agg, img_mean, img_std
-        )
+        if args.save_preds is not None:
+            cls_bundle = _infer_cls_with_logits(
+                s1_model, s2_model, c_data["x_9ch_u8"], device, args.batch_size, sel_mode, sel_agg, img_mean, img_std
+            )
+            p_sl, p_ca, cls_t = cls_bundle["slice_prob"], cls_bundle["case_prob"], cls_bundle["latency_s"]
+        else:
+            cls_bundle = None
+            p_sl, p_ca, cls_t = infer_classification_case(
+                s1_model, s2_model, c_data["x_9ch_u8"], device, args.batch_size, sel_mode, sel_agg, img_mean, img_std
+            )
         seg_out = _infer_seg_fast_dir_a(
             seg_model, c_data["x_9ch_u8"], device, args.batch_size, verify_first_slice=(idx_case == 0)
         )
@@ -300,6 +511,10 @@ def main() -> int:
         sl_mprob_vote = _extract_dir_a_mask_prob(seg_out["probs_6cls_fp16"], seg_out["ich_prob"], mask_vote_512)
         del seg_out["probs_6cls_fp16"]
 
+        ca_lp256_top2 = aggregate_z_scores(seg_out["slice_lp256"], "top2_mean")
+        ca_top20_top2 = aggregate_z_scores(seg_out["slice_top20"], "top2_mean")
+        ca_mprob_vote_max = aggregate_z_scores(sl_mprob_vote, "max")
+
         dir_a_raw.append(
             {
                 "case_id": cid,
@@ -313,12 +528,43 @@ def main() -> int:
                 "sl_lp256": seg_out["slice_lp256"],
                 "sl_top20": seg_out["slice_top20"],
                 "sl_mprob_vote": sl_mprob_vote,
-                "ca_lp256_top2": aggregate_z_scores(seg_out["slice_lp256"], "top2_mean"),
-                "ca_top20_top2": aggregate_z_scores(seg_out["slice_top20"], "top2_mean"),
-                "ca_mprob_vote_max": aggregate_z_scores(sl_mprob_vote, "max"),
+                "ca_lp256_top2": ca_lp256_top2,
+                "ca_top20_top2": ca_top20_top2,
+                "ca_mprob_vote_max": ca_mprob_vote_max,
                 "latency_s": seg_out["latency_s"],
             }
         )
+
+        if args.save_preds is not None and cls_bundle is not None:
+            seg_ca_vox, seg_sl_vox = count_mask_voxels_by_class(pred_zyx)
+            vote_ca_vox, vote_sl_vox = count_mask_voxels_by_class(mask_vote_orig)
+            saved_pred_records.append(
+                {
+                    "case_id": cid,
+                    "is_nb80": bool(c_data["is_normal"]),
+                    "voxel_volume_ml": float(c_data["voxel_vol_mm3"]) / 1000.0,
+                    "spacing_mm": c_data["spacing_zyx"],
+                    "y_case": c_data["y_case"],
+                    "y_slice": c_data["y_slice"],
+                    "cls_case_prob": p_ca,
+                    "cls_slice_prob": p_sl,
+                    "cls_case_logits": cls_bundle["case_logits"],
+                    "cls_slice_logits": cls_bundle["slice_logits"],
+                    "cls_s1_slice_logits": cls_bundle["s1_slice_logits"],
+                    "cls_s2_slice_logits": cls_bundle["s2_slice_logits"],
+                    "dir_a_case_prob": ca_mprob_vote_max,
+                    "dir_a_slice_prob": sl_mprob_vote,
+                    "dir_a_lp256_case_prob": ca_lp256_top2,
+                    "dir_a_lp256_slice_prob": seg_out["slice_lp256"],
+                    "dir_a_top20_case_prob": ca_top20_top2,
+                    "dir_a_top20_slice_prob": seg_out["slice_top20"],
+                    "seg_case_voxels": seg_ca_vox,
+                    "seg_slice_voxels": seg_sl_vox,
+                    "seg_vote_case_voxels": vote_ca_vox,
+                    "seg_vote_slice_voxels": vote_sl_vox,
+                    "seg_slice_max_prob": seg_out["slice_max_prob"],
+                }
+            )
 
         if c_data["is_normal"]:
             vox_mm3 = c_data["voxel_vol_mm3"]
@@ -456,6 +702,9 @@ def main() -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {args.output}")
+    if args.save_preds is not None:
+        saved_path = save_val_nb80_predictions_npz(args.save_preds, saved_pred_records)
+        print(f"Wrote {saved_path} ({len(saved_pred_records)} cases)")
     return 0
 
 

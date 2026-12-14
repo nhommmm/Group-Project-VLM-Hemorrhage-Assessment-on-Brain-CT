@@ -216,6 +216,164 @@ def _summarize_conflicts(status_counts: dict[str, int], total: int) -> dict:
     }
 
 
+def compute_cohens_kappa(rater_a: np.ndarray, rater_b: np.ndarray) -> float | None:
+    """Compute binary Cohen's Kappa safely with explicit degenerate-case handling.
+
+    Convention (never crashes or emits silent NaN):
+    - Empty inputs (N == 0): return None.
+    - Both arrays constant and identical (all-0 or all-1, so p_o == p_e == 1 and
+      denominator 1 - p_e == 0): return None (mathematically undefined 0/0; inspect
+      raw agreement_rate == 1.0 alongside this metric).
+    - Only one array constant (or both constant and opposite): denominator 1 - p_e > 0,
+      exact formula yields 0.0 (matching sklearn.metrics.cohen_kappa_score).
+    """
+    a = np.asarray(rater_a, dtype=bool).ravel()
+    b = np.asarray(rater_b, dtype=bool).ravel()
+    if a.shape != b.shape:
+        raise ValueError(f"Shape mismatch for Cohen's Kappa: {a.shape} vs {b.shape}")
+    n = int(a.size)
+    if n == 0:
+        return None
+
+    both_pos = int(np.count_nonzero(a & b))
+    both_neg = int(np.count_nonzero((~a) & (~b)))
+    a_pos = int(np.count_nonzero(a))
+    b_pos = int(np.count_nonzero(b))
+
+    p_o = (both_pos + both_neg) / float(n)
+    p_e = ((a_pos * b_pos) + ((n - a_pos) * (n - b_pos))) / float(n * n)
+    denom = 1.0 - p_e
+    if abs(denom) <= 1e-12:
+        return None
+    kappa = (p_o - p_e) / denom
+    # Clamp tiny floating-point overshoot beyond [-1.0, 1.0].
+    return float(max(-1.0, min(1.0, kappa)))
+
+
+def compute_binary_agreement(rater_a: np.ndarray, rater_b: np.ndarray) -> dict:
+    """Compute observed agreement, disagreement rate, Cohen's Kappa, and 2x2 counts."""
+    a = np.asarray(rater_a, dtype=bool).ravel()
+    b = np.asarray(rater_b, dtype=bool).ravel()
+    if a.shape != b.shape:
+        raise ValueError(f"Shape mismatch for binary agreement: {a.shape} vs {b.shape}")
+    n = int(a.size)
+    if n == 0:
+        return {
+            "n": 0,
+            "agreement_rate": None,
+            "disagreement_rate": None,
+            "cohens_kappa": None,
+            "both_pos": 0,
+            "both_neg": 0,
+            "cls_only_pos": 0,
+            "seg_only_pos": 0,
+        }
+
+    both_pos = int(np.count_nonzero(a & b))
+    both_neg = int(np.count_nonzero((~a) & (~b)))
+    cls_only_pos = int(np.count_nonzero(a & (~b)))
+    seg_only_pos = int(np.count_nonzero((~a) & b))
+    agree = (both_pos + both_neg) / float(n)
+    kappa = compute_cohens_kappa(a, b)
+    return {
+        "n": n,
+        "agreement_rate": round(agree, 6),
+        "disagreement_rate": round(1.0 - agree, 6),
+        "cohens_kappa": None if kappa is None else round(kappa, 6),
+        "both_pos": both_pos,
+        "both_neg": both_neg,
+        "cls_only_pos": cls_only_pos,
+        "seg_only_pos": seg_only_pos,
+    }
+
+
+def compute_multilabel_agreement(
+    cls_bin: np.ndarray,
+    seg_bin: np.ndarray,
+    label_names: tuple[str, ...] = CLS_LABEL_NAMES,
+) -> dict:
+    """Compute per-label agreement/Kappa and exact-all-label agreement on (N, C) binary arrays."""
+    c_arr = np.asarray(cls_bin, dtype=bool)
+    s_arr = np.asarray(seg_bin, dtype=bool)
+    if c_arr.ndim != 2 or s_arr.ndim != 2 or c_arr.shape != s_arr.shape:
+        raise ValueError(f"Expected matching 2D arrays, got {c_arr.shape} vs {s_arr.shape}")
+    if c_arr.shape[1] != len(label_names):
+        raise ValueError(f"Column count {c_arr.shape[1]} != len(label_names) {len(label_names)}")
+
+    n = int(c_arr.shape[0])
+    per_label = {
+        lbl: compute_binary_agreement(c_arr[:, idx], s_arr[:, idx])
+        for idx, lbl in enumerate(label_names)
+    }
+    if n == 0:
+        return {
+            "n": 0,
+            "exact_all_labels_agreement_rate": None,
+            "exact_all_labels_disagreement_rate": None,
+            "macro_agreement_rate": None,
+            "macro_disagreement_rate": None,
+            "macro_cohens_kappa": None,
+            "per_label": per_label,
+        }
+
+    exact_match = float(np.mean(np.all(c_arr == s_arr, axis=1)))
+    valid_ag = [v["agreement_rate"] for v in per_label.values() if v["agreement_rate"] is not None]
+    valid_kp = [v["cohens_kappa"] for v in per_label.values() if v["cohens_kappa"] is not None]
+    macro_ag = float(np.mean(valid_ag)) if valid_ag else None
+    macro_kp = float(np.mean(valid_kp)) if valid_kp else None
+    return {
+        "n": n,
+        "exact_all_labels_agreement_rate": round(exact_match, 6),
+        "exact_all_labels_disagreement_rate": round(1.0 - exact_match, 6),
+        "macro_agreement_rate": None if macro_ag is None else round(macro_ag, 6),
+        "macro_disagreement_rate": None if macro_ag is None else round(1.0 - macro_ag, 6),
+        "macro_cohens_kappa": None if macro_kp is None else round(macro_kp, 6),
+        "per_label": per_label,
+    }
+
+
+def _split_agreement_by_cohort(
+    cls_bin: np.ndarray,
+    seg_bin: np.ndarray,
+    is_normal: np.ndarray,
+    label_names: tuple[str, ...] = CLS_LABEL_NAMES,
+) -> dict:
+    """Evaluate agreement separately on All (Val+NB80), BHSD_Val (diseased), and NB80 (normal)."""
+    c_arr = np.asarray(cls_bin, dtype=bool)
+    s_arr = np.asarray(seg_bin, dtype=bool)
+    nb_mask = np.asarray(is_normal, dtype=bool).ravel()
+    if c_arr.shape[0] != nb_mask.shape[0] or s_arr.shape[0] != nb_mask.shape[0]:
+        raise ValueError(
+            f"Length mismatch: cls={c_arr.shape[0]}, seg={s_arr.shape[0]}, is_normal={nb_mask.shape[0]}"
+        )
+    dis_mask = ~nb_mask
+    return {
+        "all": compute_multilabel_agreement(c_arr, s_arr, label_names=label_names),
+        "bhsd_val": compute_multilabel_agreement(c_arr[dis_mask], s_arr[dis_mask], label_names=label_names),
+        "nb80": compute_multilabel_agreement(c_arr[nb_mask], s_arr[nb_mask], label_names=label_names),
+    }
+
+
+def compute_case_level_agreement(
+    cls_case_bin: np.ndarray,
+    seg_case_bin: np.ndarray,
+    is_normal: np.ndarray,
+    label_names: tuple[str, ...] = CLS_LABEL_NAMES,
+) -> dict:
+    """Compute case-level Cls-Seg agreement, disagreement rate, and Cohen's Kappa across 3 splits."""
+    return _split_agreement_by_cohort(cls_case_bin, seg_case_bin, is_normal, label_names=label_names)
+
+
+def compute_slice_level_agreement(
+    cls_slice_bin: np.ndarray,
+    seg_slice_bin: np.ndarray,
+    slice_is_normal: np.ndarray,
+    label_names: tuple[str, ...] = CLS_LABEL_NAMES,
+) -> dict:
+    """Compute slice-level Cls-Seg agreement, disagreement rate, and Cohen's Kappa across 3 splits."""
+    return _split_agreement_by_cohort(cls_slice_bin, seg_slice_bin, slice_is_normal, label_names=label_names)
+
+
 def evaluate_go_nogo_gates(
     report: dict,
     min_smoke_dice: float = 0.5560,
@@ -237,7 +395,7 @@ def evaluate_go_nogo_gates(
     seg_spec = ga["normal_scans"]["seg_any_ich_specificity"] if ga["normal_scans"]["num_cases"] > 0 else None
     seg_nb_ok = None if seg_spec is None else bool(seg_spec >= min_nb_spec)
 
-    active = [g for g in (dice_ok, lat_ok, cls_nb_ok, gd["schema_v1_check_passed"]) if g is not None]
+    active = [g for g in (dice_ok, lat_ok, cls_nb_ok, seg_nb_ok, gd["schema_v1_check_passed"]) if g is not None]
     return {
         "thresholds": {
             "min_smoke_dice": min_smoke_dice,
@@ -279,6 +437,8 @@ def evaluate_cohort(
 
     y_cases, p_cases = [], []
     y_slices, p_slices = [], []
+    cls_case_bins, seg_case_bins, case_is_normal = [], [], []
+    cls_slice_bins, seg_slice_bins, slice_is_normal = [], [], []
     latencies = []
 
     for rec in records:
@@ -296,6 +456,29 @@ def evaluate_cohort(
             for c in range(1, 6)
             if np.any(rec.pred_zyx == c)
         ]
+
+        cls_sub_set = set(rec.cls_subtypes_pred)
+        seg_sub_set = set(seg_subs)
+        cls_case_bins.append([bool(rec.cls_any_pred)] + [s in cls_sub_set for s in SUBTYPES])
+        seg_case_bins.append([pred_vol_ml > 0.0] + [s in seg_sub_set for s in SUBTYPES])
+        case_is_normal.append(bool(rec.is_normal))
+
+        if (
+            rec.cls_slice_prob is not None
+            and slice_thresholds is not None
+            and rec.cls_slice_prob.shape[0] == rec.pred_zyx.shape[0]
+        ):
+            z_len = int(rec.pred_zyx.shape[0])
+            c_sl = np.zeros((z_len, len(CLS_LABEL_NAMES)), dtype=bool)
+            s_sl = np.zeros((z_len, len(CLS_LABEL_NAMES)), dtype=bool)
+            s_sl[:, 0] = np.any(pred_bin, axis=(1, 2))
+            for col, lbl in enumerate(CLS_LABEL_NAMES):
+                c_sl[:, col] = rec.cls_slice_prob[:, col] >= float(slice_thresholds[lbl])
+                if col > 0:
+                    s_sl[:, col] = np.any(rec.pred_zyx == CLS_TO_SEG_IDX[col], axis=(1, 2))
+            cls_slice_bins.append(c_sl)
+            seg_slice_bins.append(s_sl)
+            slice_is_normal.append(np.full(z_len, bool(rec.is_normal), dtype=bool))
 
         c_res = assess_consistency(
             cls_any_ich=rec.cls_any_pred,
@@ -521,6 +704,21 @@ def evaluate_cohort(
         for err in validate_findings(payload):
             schema_errors.append(f"{tag}: {err}")
 
+    case_agreement = compute_case_level_agreement(
+        np.asarray(cls_case_bins, dtype=bool),
+        np.asarray(seg_case_bins, dtype=bool),
+        np.asarray(case_is_normal, dtype=bool),
+    )
+    slice_agreement = (
+        compute_slice_level_agreement(
+            np.concatenate(cls_slice_bins, axis=0),
+            np.concatenate(seg_slice_bins, axis=0),
+            np.concatenate(slice_is_normal, axis=0),
+        )
+        if cls_slice_bins
+        else None
+    )
+
     group_d = {
         "combined": _summarize_conflicts(st_all, len(records)),
         "diseased_only": _summarize_conflicts(st_dis, len(diseased_rows)),
@@ -528,6 +726,10 @@ def evaluate_cohort(
         "disagreement_by_subtype": {
             s: {**disagreement_by_sub[s], "total": disagreement_by_sub[s]["cls_only"] + disagreement_by_sub[s]["seg_only"]}
             for s in SUBTYPES
+        },
+        "cls_seg_agreement": {
+            "case_level": case_agreement,
+            "slice_level": slice_agreement,
         },
         "schema_v1_check_passed": len(schema_errors) == 0,
         "schema_v1_errors": schema_errors,
