@@ -284,7 +284,7 @@ if TORCH_AVAILABLE:
             return seg_out, cls_logits
 
     class MultiTaskLoss(nn.Module):
-        """Joint Seg (DiceCE + DeepSupervision) + Cls (BCEWithLogits) + FixedConsistencyLoss."""
+        """Joint Seg (DiceCE + explicit exp-weighted DeepSupervision) + Cls (BCEWithLogits) + FixedConsistencyLoss."""
 
         def __init__(
             self,
@@ -298,9 +298,9 @@ if TORCH_AVAILABLE:
             use_deep_supervision: bool = True,
         ) -> None:
             super().__init__()
-            from monai.losses import DeepSupervisionLoss, DiceCELoss
+            from monai.losses import DiceCELoss
 
-            base_seg = DiceCELoss(
+            self.seg_loss = DiceCELoss(
                 include_background=False,
                 squared_pred=True,
                 smooth_nr=0.0,
@@ -309,11 +309,7 @@ if TORCH_AVAILABLE:
                 to_onehot_y=True,
                 batch=True,
             )
-            self.seg_loss = (
-                DeepSupervisionLoss(loss=base_seg, weight_mode="exp")
-                if use_deep_supervision
-                else base_seg
-            )
+            self.use_deep_supervision = bool(use_deep_supervision)
             pos_w = torch.tensor([float(any_pos_weight), 1.0, 1.0, 1.0, 1.0, 1.0], dtype=torch.float32)
             self.register_buffer("cls_pos_weight", pos_w)
             self.cons_loss = FixedConsistencyLoss(
@@ -325,6 +321,40 @@ if TORCH_AVAILABLE:
             self.lambda_cls = float(lambda_cls)
             self.lambda_cons = float(lambda_cons)
 
+        def _compute_seg_deep_supervision_loss(
+            self,
+            seg_out: Any,
+            mask_target: torch.Tensor,
+        ) -> torch.Tensor:
+            """Compute exp-weighted Deep Supervision DiceCE safely on float32-interpolated masks.
+
+            Avoids MONAI DeepSupervisionLoss calling F.interpolate directly on torch.long masks
+            (which raises NotImplementedError for upsample_nearest2d_channels_last on newer PyTorch).
+            """
+            if isinstance(seg_out, (list, tuple)) and self.use_deep_supervision:
+                preds = list(seg_out)
+                raw_weights = [1.0 / (2.0**i) for i in range(len(preds))]
+                w_sum = sum(raw_weights)
+                loss_seg = preds[0].float().new_zeros(())
+                for pred_i, w_i in zip(preds, raw_weights):
+                    if tuple(pred_i.shape[2:]) != tuple(mask_target.shape[2:]):
+                        tgt_i = F.interpolate(
+                            mask_target.float(), size=pred_i.shape[2:], mode="nearest"
+                        ).long()
+                    else:
+                        tgt_i = mask_target.long()
+                    loss_seg = loss_seg + (w_i / w_sum) * self.seg_loss(pred_i.float(), tgt_i)
+                return loss_seg
+
+            pred_full = seg_out[0] if isinstance(seg_out, (list, tuple)) else seg_out
+            if tuple(pred_full.shape[2:]) != tuple(mask_target.shape[2:]):
+                tgt_full = F.interpolate(
+                    mask_target.float(), size=pred_full.shape[2:], mode="nearest"
+                ).long()
+            else:
+                tgt_full = mask_target.long()
+            return self.seg_loss(pred_full.float(), tgt_full)
+
         def forward(
             self,
             seg_out: Any,
@@ -333,7 +363,7 @@ if TORCH_AVAILABLE:
             cls_target: torch.Tensor,
             detach_seg_for_cons: bool = False,
         ) -> tuple[torch.Tensor, dict[str, float]]:
-            loss_seg = self.seg_loss(seg_out, mask_target)
+            loss_seg = self._compute_seg_deep_supervision_loss(seg_out, mask_target)
             loss_cls = F.binary_cross_entropy_with_logits(
                 cls_logits.float(),
                 cls_target.float(),

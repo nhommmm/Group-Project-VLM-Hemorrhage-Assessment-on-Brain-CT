@@ -179,7 +179,7 @@ def test_fixed_consistency_loss_topk_lse_and_detach_gradients() -> None:
 
 
 def test_multitask_model_and_loss_forward_backward() -> None:
-    """Full PyTorch + MONAI smoke test for MultiTaskSegResNetDS and MultiTaskLoss."""
+    """Full PyTorch + MONAI smoke test for MultiTaskSegResNetDS and MultiTaskLoss on CPU (+ CUDA if available)."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("monai")
     from model_multitask_p4 import (
@@ -188,33 +188,40 @@ def test_multitask_model_and_loss_forward_backward() -> None:
         mask_to_slice_cls_targets_torch,
     )
 
-    model = MultiTaskSegResNetDS(in_channels=9, out_channels=6, init_filters=16, dsdepth=3)
-    criterion = MultiTaskLoss(
-        lambda_cls=0.5,
-        lambda_cons=0.3,
-        any_pos_weight=1.0,
-        cons_pool="topk",
-        cons_topk=12,
-    )
-    assert float(criterion.cls_pos_weight[0].item()) == pytest.approx(1.0)
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
 
-    x = torch.randn((2, 9, 64, 64))
-    mask = torch.zeros((2, 1, 64, 64), dtype=torch.long)
-    mask[0, 0, 10:14, 10:14] = 5  # SDH in slice 0; slice 1 is normal NB
-    cls_tgt = mask_to_slice_cls_targets_torch(mask)
-    assert cls_tgt[0].tolist() == [1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
-    assert cls_tgt[1].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for dev in devices:
+        model = MultiTaskSegResNetDS(in_channels=9, out_channels=6, init_filters=16, dsdepth=3).to(dev)
+        criterion = MultiTaskLoss(
+            lambda_cls=0.5,
+            lambda_cons=0.3,
+            any_pos_weight=1.0,
+            cons_pool="topk",
+            cons_topk=12,
+            use_deep_supervision=True,
+        ).to(dev)
+        assert float(criterion.cls_pos_weight[0].item()) == pytest.approx(1.0)
 
-    model.train()
-    seg_out, cls_logits = model(x)
-    assert isinstance(seg_out, (list, tuple)) and len(seg_out) == 3
-    assert cls_logits.shape == (2, 6)
-    loss, stats = criterion(seg_out, cls_logits, mask, cls_tgt, detach_seg_for_cons=True)
-    assert torch.isfinite(loss) and stats["loss_total"] > 0.0
-    loss.backward()
+        x = torch.randn((2, 9, 64, 64), device=dev)
+        mask = torch.zeros((2, 1, 64, 64), dtype=torch.long, device=dev)
+        mask[0, 0, 10:14, 10:14] = 5  # SDH in slice 0; slice 1 is normal NB
+        cls_tgt = mask_to_slice_cls_targets_torch(mask)
+        assert cls_tgt[0].tolist() == [1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        assert cls_tgt[1].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-    model.eval()
-    with torch.no_grad():
-        seg_eval, cls_eval = model(x[:1])
-    assert seg_eval.shape == (1, 6, 64, 64)
-    assert cls_eval.shape == (1, 6)
+        model.train()
+        with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
+            seg_out, cls_logits = model(x)
+            assert isinstance(seg_out, (list, tuple)) and len(seg_out) == 3
+            assert cls_logits.shape == (2, 6)
+            loss, stats = criterion(seg_out, cls_logits, mask, cls_tgt, detach_seg_for_cons=True)
+        assert torch.isfinite(loss) and stats["loss_total"] > 0.0
+        loss.backward()
+
+        model.eval()
+        with torch.no_grad():
+            seg_eval, cls_eval = model(x[:1])
+        assert seg_eval.shape == (1, 6, 64, 64)
+        assert cls_eval.shape == (1, 6)
