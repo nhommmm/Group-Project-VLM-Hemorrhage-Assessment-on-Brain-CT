@@ -4,29 +4,27 @@
 
 ---
 
-## Cell 1 — Chuẩn bị môi trường, Mount Google Drive & Clone đúng nhánh
+## Cell 1 — Mount Google Drive, cài thư viện & Clone đúng nhánh vào `/content/repo`
 
-```bash
-# 1. Mount Google Drive (chạy trong cell Python của Colab)
+```python
+# Cell 1A (Python): Mount Google Drive
 from google.colab import drive
 drive.mount("/content/drive")
 ```
 
 ```bash
 %%bash
+# Cell 1B (Bash): Kiểm tra GPU, cài gói (có pydicom), clone fork về /content/repo
 set -e
 
-# 2. Kiểm tra GPU (L4 24GB hoặc A100 40GB/80GB)
 nvidia-smi --query-gpu=name,memory.total --format=csv
 
-# 3. Cài thư viện cần thiết (đã bổ sung pydicom)
 pip install -q monai nibabel pydicom scikit-learn scipy tqdm jsonschema pytest
 
-# 4. Clone đúng repo và đúng nhánh feat/block3-consensus
-REPO_DIR="/content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT"
+REPO_DIR="/content/repo"
 if [ ! -d "$REPO_DIR" ]; then
   git clone -b feat/block3-consensus \
-    https://github.com/mronion112/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT.git \
+    https://github.com/nhommmm/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT.git \
     "$REPO_DIR"
 else
   cd "$REPO_DIR" && git fetch origin && git checkout feat/block3-consensus && git pull --ff-only
@@ -37,12 +35,12 @@ fi
 
 ## Cell 2 — Smoke Test PyTorch & Anti-Leakage ngay trên Colab (BẮT BUỘC trước khi train)
 
-Chạy kiểm thử tự động các test PyTorch/MONAI của P4 (kiểm tra ánh xạ SDH kênh 5 -> cột 2, `FixedConsistencyLoss`, gradient `detach_seg`) và test xuất dữ liệu/chống rò rỉ của P5:
+Kiểm thử tự động các test PyTorch/MONAI của P4 (khóa ánh xạ SDH kênh 5 -> cột 2, `FixedConsistencyLoss`, `detach_seg`) và test xuất dữ liệu/chống rò rỉ + cờ `--trainer` của P5:
 
 ```bash
 %%bash
 set -e
-cd /content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT/blocks/block-03-deep-learning
+cd /content/repo/blocks/block-03-deep-learning
 pytest -v tools/tests/test_p4_multitask_loss.py tools/tests/test_nnunetv2_export.py tools/tests/test_consensus_metrics_and_npz.py
 ```
 
@@ -50,47 +48,89 @@ pytest -v tools/tests/test_p4_multitask_loss.py tools/tests/test_nnunetv2_export
 
 ---
 
-## Cell 3 — Giải nén dữ liệu từ Google Drive ra SSD `/content`
+## Cell 3 — Chuẩn bị dữ liệu đầu vào từ Google Drive & kiểm tra đủ 434 ca Train + 108 ca Val/NB80
 
-Điều chỉnh `DRIVE_DATA` theo thư mục trên Drive chứa `label_192.zip`, `tier1_las_bundle.tar`, và 2 file zip kết quả Part 1 / Part 2:
+Cell này chép checkpoint Part 2 (`Block3_Part2_Segmentation_Results.zip`, và Part 1 nếu có) từ `/content/drive/MyDrive/Block3_Data/` vào `results/experiments/`, giải nén BHSD (`label_192.zip`) + `tier1_las_bundle.tar` vào `.data_raw/`, rồi kiểm tra tự động đủ toàn bộ file ảnh & mask của **434 ca Train** và **108 ca Val+NB80** trước khi bấm train:
 
 ```bash
 %%bash
 set -e
-REPO_B3="/content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT/blocks/block-03-deep-learning"
-DRIVE_DATA="/content/drive/MyDrive/Block3_Data"   # Sửa nếu thư mục Drive của bạn đặt tên khác
+REPO_B3="/content/repo/blocks/block-03-deep-learning"
+DRIVE_DATA="/content/drive/MyDrive/Block3_Data"   # Sửa nếu thư mục trên Drive của bạn đặt tên khác
 
 mkdir -p "$REPO_B3/.data_raw/raw_bhsd" "$REPO_B3/.data_raw/tier1_las" "$REPO_B3/results/experiments"
 
-# Giải nén BHSD label_192 (nếu chưa có)
+# 1. Copy zip checkpoint nền (Part 2 dùng để warm-start P4; Part 1 dùng nếu cần chạy baseline)
+cp -n "$DRIVE_DATA/Block3_Part2_Segmentation_Results.zip" "$REPO_B3/results/experiments/"
+if [ -f "$DRIVE_DATA/Block3_Part1_Classification_Results.zip" ]; then
+  cp -n "$DRIVE_DATA/Block3_Part1_Classification_Results.zip" "$REPO_B3/results/experiments/"
+fi
+
+# 2. Giải nén BHSD label_192.zip vào .data_raw/raw_bhsd/
 if [ ! -d "$REPO_B3/.data_raw/raw_bhsd/label_192/images" ]; then
   unzip -q "$DRIVE_DATA/label_192.zip" -d "$REPO_B3/.data_raw/raw_bhsd/"
 fi
 
-# Giải nén Tier-1 LAS bundle (mbh_val48, clean2, nb_train250, nb_val80)
+# 3. Giải nén tier1_las_bundle.tar vào .data_raw/
 if [ ! -d "$REPO_B3/.data_raw/tier1_las/nb_val80" ]; then
   tar -xf "$DRIVE_DATA/tier1_las_bundle.tar" -C "$REPO_B3/.data_raw/"
 fi
 
-# Copy 2 file zip checkpoint nền (dùng cho warm-start P4 hoặc baseline NPZ)
-cp -n "$DRIVE_DATA/Block3_Part1_Classification_Results.zip" "$REPO_B3/results/experiments/" || true
-cp -n "$DRIVE_DATA/Block3_Part2_Segmentation_Results.zip" "$REPO_B3/results/experiments/" || true
+# 4. Kiểm tra nhanh đủ 434 ca Train + 108 ca Val/NB80 (28 BHSD Val + 80 NB80), KHÔNG đụng test.csv
+python - <<'PY'
+import csv
+from pathlib import Path
 
-ls -lh "$REPO_B3/.data_raw/raw_bhsd/label_192" "$REPO_B3/.data_raw/tier1_las"
+root = Path("/content/repo/blocks/block-03-deep-learning")
+raw_bhsd = root / ".data_raw/raw_bhsd/label_192"
+
+def check_exists(p: Path, missing: list[str]) -> None:
+    if not p.exists():
+        missing.append(str(p))
+
+missing = []
+with (root / "manifests/splits/tier1_train_manifest.csv").open(encoding="utf-8") as f:
+    tr_rows = list(csv.DictReader(f))
+for r in tr_rows:
+    check_exists(root / r["rel_image_path"], missing)
+    if int(r["is_normal"]) == 0 and r.get("rel_mask_path"):
+        check_exists(root / r["rel_mask_path"], missing)
+
+with (root / "manifests/splits/validation.csv").open(encoding="utf-8") as f:
+    va_bhsd = list(csv.DictReader(f))
+for r in va_bhsd:
+    stem = r["source_uri"].split("/")[-1].replace(".nii.gz", "")
+    check_exists(raw_bhsd / "images" / f"{stem}.nii.gz", missing)
+    check_exists(raw_bhsd / "ground truths" / f"{stem}.nii.gz", missing)
+
+with (root / "manifests/splits/nb_val_manifest.csv").open(encoding="utf-8") as f:
+    va_nb = list(csv.DictReader(f))
+for r in va_nb:
+    check_exists(root / r["rel_image_path"], missing)
+
+p2_zip = root / "results/experiments/Block3_Part2_Segmentation_Results.zip"
+check_exists(p2_zip, missing)
+
+print(f"Tier-1 Train: {len(tr_rows)} ca | BHSD Val: {len(va_bhsd)} ca | NB80 Val: {len(va_nb)} ca (Val+NB80 = {len(va_bhsd)+len(va_nb)} ca)")
+assert len(tr_rows) == 434, f"Expected 434 Train cases, got {len(tr_rows)}"
+assert len(va_bhsd) + len(va_nb) == 108, f"Expected 108 Val+NB80 cases, got {len(va_bhsd) + len(va_nb)}"
+assert not missing, f"Thieu {len(missing)} file! Vi du: {missing[:5]}"
+print("OK: Du 434 ca Train + 108 ca Val/NB80 va Part2 zip san sang!")
+PY
 ```
 
 ---
 
 ## Phần A — Chạy P4 (Multi-task 2.5D SegResNetDS + FixedConsistencyLoss)
 
-- **L4 (24 GB VRAM):** dùng `--batch-size 16`
-- **A100 (40 GB / 80 GB VRAM):** dùng `--batch-size 32`
-- Checkpoint `last.pt` và `best.pt` lưu trực tiếp lên Google Drive (`--output-dir`). Nếu Colab ngắt giữa chừng, chỉ cần chạy lại **đúng lệnh đó kèm cờ `--resume`**.
+- **L4 (24 GB VRAM):** dùng `BATCH_SIZE=16`
+- **A100 (40 GB / 80 GB VRAM):** dùng `BATCH_SIZE=32`
+- Checkpoint `last.pt` và `best.pt` lưu trực tiếp lên Google Drive (`--output-dir`). Nếu Colab ngắt giữa chừng, chỉ cần chạy lại **đúng lệnh này kèm cờ `--resume`**.
 
 ```bash
 %%bash
 set -e
-REPO_B3="/content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT/blocks/block-03-deep-learning"
+REPO_B3="/content/repo/blocks/block-03-deep-learning"
 OUT_P4="/content/drive/MyDrive/Block3_Runs/p4_multitask_tier1_topk12"
 
 # Đổi BATCH_SIZE=32 nếu chạy A100, giữ 16 nếu chạy L4
@@ -130,7 +170,7 @@ python "$REPO_B3/tools/scripts/train_p4_multitask_tier1.py" \
 set -e
 pip install -q nnunetv2
 
-REPO_B3="/content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT/blocks/block-03-deep-learning"
+REPO_B3="/content/repo/blocks/block-03-deep-learning"
 
 export nnUNet_raw="/content/nnunet_work/nnUNet_raw"
 export nnUNet_preprocessed="/content/nnunet_work/nnUNet_preprocessed"
@@ -155,10 +195,11 @@ cp "$nnUNet_raw/Dataset501_BHSD_Tier1/splits_final_locked.json" \
 echo "Da khoa splits_final.json Fold 0 thanh cong!"
 ```
 
-### B.2. Huấn luyện P5 (Khóa cờ `-p nnUNetResEncUNetMPlans` + `--c` để Resume an toàn)
+### B.2. Huấn luyện P5 (Khóa `-p nnUNetResEncUNetMPlans`, KHÔNG bật `--npz` để tránh ghi thừa 7–10 GB lên Drive)
 
-- Chạy bản Smoke Test **250 epoch** (`-tr nnUNetTrainer_250epochs`) trước để so sánh công bằng Top 5. Nếu P5 thắng vào Phase 3, mới chạy đầy đủ 1000 epoch (bỏ `-tr nnUNetTrainer_250epochs`).
-- Cờ **`--c`** (continue) tự động nối tiếp từ `checkpoint_latest.pth` trong `$nnUNet_results` trên Drive nếu Colab bị đứt session!
+- Chạy bản Smoke Test **250 epoch** (`-tr nnUNetTrainer_250epochs`) trước để so sánh công bằng Top 5. Nếu P5 thắng vào Phase 3, mới chạy đầy đủ 1000 epoch (dùng `-tr nnUNetTrainer`).
+- **Không dùng `--npz` ở lệnh train** vì `nnUNet_results` nằm trên Drive; bước B.3 sẽ tự chạy `nnUNetv2_predict --save_probabilities` trên SSD `/content/` kèm `--cleanup-raw-npz`.
+- Cờ **`--c`** (continue) nối tiếp an toàn từ `checkpoint_latest.pth` trên Drive nếu Colab bị ngắt kết nối.
 
 ```bash
 %%bash
@@ -167,16 +208,16 @@ export nnUNet_raw="/content/nnunet_work/nnUNet_raw"
 export nnUNet_preprocessed="/content/nnunet_work/nnUNet_preprocessed"
 export nnUNet_results="/content/drive/MyDrive/Block3_Runs/nnUNet_results"
 
-# Lần đầu chạy (bỏ --c ở lượt đầu tiên; từ lượt nối tiếp thêm --c):
+# Lần đầu chạy (không bật --npz để tiết kiệm 7-10 GB dung lượng Google Drive):
 nnUNetv2_train 501 3d_fullres 0 \
   -p nnUNetResEncUNetMPlans \
-  -tr nnUNetTrainer_250epochs \
-  --npz
+  -tr nnUNetTrainer_250epochs
 ```
 
 ```bash
 %%bash
-# Nếu Colab ngắt giữa chừng -> chỉ cần mount Drive, chạy lại B.1 (nếu /content bị reset), rồi chạy lệnh RESUME này:
+# Nếu Colab ngắt giữa chừng -> mount Drive, chạy lại Cell 3 & B.1 (nếu /content bị reset), rồi chạy lệnh RESUME này:
+set -e
 export nnUNet_raw="/content/nnunet_work/nnUNet_raw"
 export nnUNet_preprocessed="/content/nnunet_work/nnUNet_preprocessed"
 export nnUNet_results="/content/drive/MyDrive/Block3_Runs/nnUNet_results"
@@ -187,14 +228,14 @@ nnUNetv2_train 501 3d_fullres 0 \
   --c
 ```
 
-### B.3. Chấm điểm Val + NB80 (108 ca) theo 2 chế độ: Tắt TTA & Bật TTA (tự dọn `.npz` 3D)
+### B.3. Chấm điểm Val + NB80 (108 ca) theo 2 chế độ: Tắt TTA & Bật TTA (khớp `--trainer nnUNetTrainer_250epochs`)
 
-Chạy từng lô nhỏ (`--chunk-size 12`) trên SSD `/content/nnunet_tmp_pred` và bật `--cleanup-raw-npz` để xóa ngay file `.npz` 3D thô sau mỗi ca (giữ dung lượng ổ đĩa `< 1 GB` thay vì phình `7-10 GB`):
+Chạy từng lô nhỏ (`--chunk-size 12`) trên SSD `/content/` và bật `--cleanup-raw-npz` để xóa ngay file `.npz` 3D thô sau mỗi ca (giữ dung lượng SSD `< 1 GB` và không đổ rác lên Drive):
 
 ```bash
 %%bash
 set -e
-REPO_B3="/content/Group-Project-VLM-Hemorrhage-Assessment-on-Brain-CT/blocks/block-03-deep-learning"
+REPO_B3="/content/repo/blocks/block-03-deep-learning"
 OUT_P5="/content/drive/MyDrive/Block3_Runs/p5_nnunetv2_resencm"
 mkdir -p "$OUT_P5"
 
@@ -211,13 +252,14 @@ python "$REPO_B3/tools/scripts/eval_nnunetv2_val_nb.py" \
   --dataset-id 501 \
   --config 3d_fullres \
   --plans nnUNetResEncUNetMPlans \
+  --trainer nnUNetTrainer_250epochs \
   --fold 0 \
   --run-predict \
   --chunk-size 12 \
   --disable-tta \
   --cleanup-raw-npz
 
-# Chế độ 2: BẬT TTA — so sánh độ chính xác vs thời gian chạy (để kiểm tra có vượt mốc 60 giây/ca không)
+# Chế độ 2: BẬT TTA — so sánh độ chính xác vs thời gian chạy (kiểm tra có vượt mốc 60 giây/ca không)
 python "$REPO_B3/tools/scripts/eval_nnunetv2_val_nb.py" \
   --pred-dir /content/nnunet_tmp_pred_tta \
   --output-json "$OUT_P5/p5_val_nb80_eval_tta.json" \
@@ -226,6 +268,7 @@ python "$REPO_B3/tools/scripts/eval_nnunetv2_val_nb.py" \
   --dataset-id 501 \
   --config 3d_fullres \
   --plans nnUNetResEncUNetMPlans \
+  --trainer nnUNetTrainer_250epochs \
   --fold 0 \
   --run-predict \
   --chunk-size 12 \

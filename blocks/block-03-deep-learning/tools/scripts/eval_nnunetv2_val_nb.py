@@ -232,17 +232,83 @@ def _load_val_nb80_case_specs(
     return specs
 
 
+def resolve_nnunetv2_results_dir(
+    nnunet_results_root: Path,
+    dataset_id: int,
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetResEncUNetMPlans",
+    config: str = "3d_fullres",
+    dataset_name: str = "BHSD_Tier1",
+) -> Path:
+    """Resolve nnU-Net v2 trained model directory <nnUNet_results>/DatasetXXX_*/<trainer>__<plans>__<config>."""
+    prefix = f"Dataset{int(dataset_id):03d}_"
+    ds_dir: Path | None = None
+    if nnunet_results_root.exists():
+        matches = sorted(p for p in nnunet_results_root.iterdir() if p.is_dir() and p.name.startswith(prefix))
+        if matches:
+            ds_dir = matches[0]
+    if ds_dir is None:
+        ds_dir = nnunet_results_root / f"{prefix}{dataset_name}"
+    return ds_dir / f"{trainer}__{plans}__{config}"
+
+
+def build_nnunetv2_predict_cmd(
+    input_dir: Path,
+    output_dir: Path,
+    dataset_id: int,
+    config: str = "3d_fullres",
+    plans: str = "nnUNetResEncUNetMPlans",
+    trainer: str = "nnUNetTrainer",
+    fold: str = "0",
+    disable_tta: bool = False,
+) -> list[str]:
+    """Build canonical nnUNetv2_predict CLI command including explicit -tr <trainer>."""
+    cmd = [
+        "nnUNetv2_predict",
+        "-i",
+        str(input_dir),
+        "-o",
+        str(output_dir),
+        "-d",
+        str(dataset_id),
+        "-c",
+        config,
+        "-p",
+        plans,
+        "-tr",
+        trainer,
+        "-f",
+        str(fold),
+        "--save_probabilities",
+    ]
+    if disable_tta:
+        cmd.append("--disable_tta")
+    return cmd
+
+
 def _run_nnunetv2_predict_chunk(
     chunk_specs: list[dict],
     pred_dir: Path,
     dataset_id: int,
     config: str,
     plans: str,
+    trainer: str,
     fold: str,
     disable_tta: bool,
     nnunet_images_tr: Path | None = None,
 ) -> float:
     """Invoke nnUNetv2_predict on a small chunk of cases and return average latency per case."""
+    results_env = os.environ.get("nnUNet_results")
+    if results_env:
+        expected_model_dir = resolve_nnunetv2_results_dir(
+            Path(results_env), dataset_id=dataset_id, trainer=trainer, plans=plans, config=config
+        )
+        if not expected_model_dir.exists():
+            raise FileNotFoundError(
+                f"Expected nnU-Net v2 results folder not found: {expected_model_dir} "
+                f"(verify --trainer={trainer!r}, --plans={plans!r}, --config={config!r}, and nnUNet_results)"
+            )
+
     pred_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nnunet_chunk_in_") as tmp_in_str:
         tmp_in = Path(tmp_in_str)
@@ -259,24 +325,16 @@ def _run_nnunetv2_predict_chunk(
             except OSError:
                 shutil.copy2(src, dst)
 
-        cmd = [
-            "nnUNetv2_predict",
-            "-i",
-            str(tmp_in),
-            "-o",
-            str(pred_dir),
-            "-d",
-            str(dataset_id),
-            "-c",
-            config,
-            "-p",
-            plans,
-            "-f",
-            str(fold),
-            "--save_probabilities",
-        ]
-        if disable_tta:
-            cmd.append("--disable_tta")
+        cmd = build_nnunetv2_predict_cmd(
+            input_dir=tmp_in,
+            output_dir=pred_dir,
+            dataset_id=dataset_id,
+            config=config,
+            plans=plans,
+            trainer=trainer,
+            fold=fold,
+            disable_tta=disable_tta,
+        )
 
         t0 = time.perf_counter()
         subprocess.run(cmd, check=True)
@@ -298,6 +356,7 @@ def evaluate_nnunetv2_val_nb80(
     dataset_id: int = 501,
     config: str = "3d_fullres",
     plans: str = "nnUNetResEncUNetMPlans",
+    trainer: str = "nnUNetTrainer",
     fold: str = "0",
     nnunet_images_tr: Path | None = None,
     timing_by_case: dict[str, float] | None = None,
@@ -318,6 +377,7 @@ def evaluate_nnunetv2_val_nb80(
                 dataset_id=dataset_id,
                 config=config,
                 plans=plans,
+                trainer=trainer,
                 fold=fold,
                 disable_tta=disable_tta,
                 nnunet_images_tr=nnunet_images_tr,
@@ -460,6 +520,7 @@ def evaluate_nnunetv2_val_nb80(
             "dataset_id": int(dataset_id),
             "configuration": config,
             "plans": plans,
+            "trainer": trainer,
             "fold": str(fold),
             "tta_enabled": not bool(disable_tta),
             "cleanup_raw_npz": bool(cleanup_raw_npz),
@@ -510,6 +571,12 @@ def main() -> int:
     parser.add_argument("--dataset-id", type=int, default=501)
     parser.add_argument("--config", type=str, default="3d_fullres")
     parser.add_argument("--plans", type=str, default="nnUNetResEncUNetMPlans")
+    parser.add_argument(
+        "--trainer",
+        type=str,
+        default="nnUNetTrainer",
+        help="nnU-Net v2 trainer class name (e.g. nnUNetTrainer or nnUNetTrainer_250epochs).",
+    )
     parser.add_argument("--fold", type=str, default="0")
     parser.add_argument("--nnunet-images-tr", type=Path, default=None)
     parser.add_argument("--timing-json", type=Path, default=None, help="Optional {case_id: latency_s} JSON map.")
@@ -536,6 +603,7 @@ def main() -> int:
         dataset_id=args.dataset_id,
         config=args.config,
         plans=args.plans,
+        trainer=args.trainer,
         fold=args.fold,
         nnunet_images_tr=args.nnunet_images_tr,
         timing_by_case=timing_map,

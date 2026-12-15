@@ -19,7 +19,11 @@ for _p in (TOOLS_SRC, TOOLS_SCRIPTS):
         sys.path.insert(0, str(_p))
 
 from eval_baseline_val_nb import load_val_nb80_predictions_npz  # noqa: E402
-from eval_nnunetv2_val_nb import evaluate_nnunetv2_val_nb80  # noqa: E402
+from eval_nnunetv2_val_nb import (  # noqa: E402
+    build_nnunetv2_predict_cmd,
+    evaluate_nnunetv2_val_nb80,
+    resolve_nnunetv2_results_dir,
+)
 from export_tier1_to_nnunetv2 import (  # noqa: E402
     NNUNET_LABELS,
     export_tier1_to_nnunetv2,
@@ -312,3 +316,49 @@ def test_eval_nnunetv2_streaming_sdh_mapping_and_cleanup_raw_npz(tmp_path: Path)
     assert bundle["dir_a_case_prob"][0, 2] == pytest.approx(0.95, abs=1e-5)  # SDH (col 2)
     assert bundle["dir_a_case_prob"][0, 4] == pytest.approx(0.0, abs=1e-6)   # IPH (col 4)
     assert np.allclose(bundle["dir_a_case_prob"][1], 0.0)                    # NB80 clean
+
+
+def test_eval_nnunetv2_trainer_flag_cmd_and_results_dir(tmp_path: Path) -> None:
+    """--trainer must flow into nnUNetv2_predict (-tr) and nnUNet_results path resolution."""
+    cmd_notta = build_nnunetv2_predict_cmd(
+        input_dir=tmp_path / "in",
+        output_dir=tmp_path / "out",
+        dataset_id=501,
+        config="3d_fullres",
+        plans="nnUNetResEncUNetMPlans",
+        trainer="nnUNetTrainer_250epochs",
+        fold="0",
+        disable_tta=True,
+    )
+    assert "-tr" in cmd_notta
+    assert cmd_notta[cmd_notta.index("-tr") + 1] == "nnUNetTrainer_250epochs"
+    assert cmd_notta[cmd_notta.index("-p") + 1] == "nnUNetResEncUNetMPlans"
+    assert "--disable_tta" in cmd_notta
+    assert "--save_probabilities" in cmd_notta
+
+    cmd_tta = build_nnunetv2_predict_cmd(
+        input_dir=tmp_path / "in",
+        output_dir=tmp_path / "out",
+        dataset_id=501,
+        trainer="nnUNetTrainer",
+        disable_tta=False,
+    )
+    assert cmd_tta[cmd_tta.index("-tr") + 1] == "nnUNetTrainer"
+    assert "--disable_tta" not in cmd_tta
+
+    # Results directory lookup with existing custom dataset folder name.
+    res_root = tmp_path / "nnUNet_results"
+    expected = (
+        res_root
+        / "Dataset501_BHSD_Tier1"
+        / "nnUNetTrainer_250epochs__nnUNetResEncUNetMPlans__3d_fullres"
+    )
+    expected.mkdir(parents=True)
+    resolved = resolve_nnunetv2_results_dir(
+        res_root,
+        dataset_id=501,
+        trainer="nnUNetTrainer_250epochs",
+        plans="nnUNetResEncUNetMPlans",
+        config="3d_fullres",
+    )
+    assert resolved == expected
