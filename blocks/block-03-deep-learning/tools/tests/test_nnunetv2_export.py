@@ -20,8 +20,10 @@ for _p in (TOOLS_SRC, TOOLS_SCRIPTS):
 
 from eval_baseline_val_nb import load_val_nb80_predictions_npz  # noqa: E402
 from eval_nnunetv2_val_nb import (  # noqa: E402
+    build_arg_parser as build_p5_eval_arg_parser,
     build_nnunetv2_predict_cmd,
     evaluate_nnunetv2_val_nb80,
+    extract_compact_case_features_from_nnunet,
     resolve_nnunetv2_results_dir,
 )
 from export_tier1_to_nnunetv2 import (  # noqa: E402
@@ -308,6 +310,10 @@ def test_eval_nnunetv2_streaming_sdh_mapping_and_cleanup_raw_npz(tmp_path: Path)
     assert rep["go_nogo_gates"]["nb_val_seg_specificity_ok"] is True
     assert rep["go_nogo_gates"]["latency_ok"] is True
     assert "cls_seg_agreement" in rep["group_d_consistency_and_system"]
+    assert len(rep["per_case_metrics"]) == 1
+    assert rep["per_case_metrics"][0]["case_id"] == va_bhsd_1
+    assert rep["nb80_fp_vol_ml"] == {va_nb_1: 0.0}
+    assert payload["nnunet_settings"]["edh_sdh_voting"] == "off"
 
     # Validate Phase-1 NPZ bundle and verify SDH landed strictly in col 2 (not IPH col 4).
     bundle = load_val_nb80_predictions_npz(out_npz)
@@ -363,3 +369,69 @@ def test_eval_nnunetv2_trainer_flag_cmd_and_results_dir(tmp_path: Path) -> None:
         config="3d_fullres",
     )
     assert resolved == expected
+
+
+def test_eval_nnunetv2_default_edh_sdh_voting_is_off_and_on_still_works(tmp_path: Path) -> None:
+    """--edh-sdh-voting defaults to 'off' (preserving EDH touching SDH), while 'on' remains available for A/B."""
+    parser = build_p5_eval_arg_parser()
+    args_default = parser.parse_args(["--pred-dir", str(tmp_path), "--output-json", str(tmp_path / "out.json")])
+    assert args_default.edh_sdh_voting == "off"
+    args_3b2 = parser.parse_args(
+        [
+            "--pred-dir",
+            str(tmp_path),
+            "--output-json",
+            str(tmp_path / "out.json"),
+            "--trainer",
+            "nnUNetTrainer_500epochs_NBCalib",
+        ]
+    )
+    assert args_3b2.trainer == "nnUNetTrainer_500epochs_NBCalib"
+    assert args_3b2.edh_sdh_voting == "off"
+    args_on = parser.parse_args(
+        ["--pred-dir", str(tmp_path), "--output-json", str(tmp_path / "out.json"), "--edh-sdh-voting", "on"]
+    )
+    assert args_on.edh_sdh_voting == "on"
+
+    # Build a 3D mask where 8 EDH (1) voxels touch 16 SDH (5) voxels.
+    pred_xyz = np.zeros((16, 16, 4), dtype=np.uint8)
+    pred_xyz[4:6, 4:6, 1:3] = 1  # 8 EDH voxels
+    pred_xyz[6:8, 4:8, 1:3] = 5  # 16 SDH voxels
+    pred_nii = tmp_path / "case_edh.nii.gz"
+    _make_las_nifti(pred_nii, pred_xyz)
+
+    probs = np.zeros((6, 4, 16, 16), dtype=np.float32)
+    probs[0] = 1.0
+    probs[0, 1:3, 4:6, 4:6] = 0.05
+    probs[1, 1:3, 4:6, 4:6] = 0.95
+    probs[0, 1:3, 4:8, 6:8] = 0.05
+    probs[5, 1:3, 4:8, 6:8] = 0.95
+    pred_npz = tmp_path / "case_edh.npz"
+    np.savez_compressed(pred_npz, probabilities=probs)
+
+    # Default (no edh_sdh_voting arg) MUST keep EDH intact (voting=off).
+    feat_default = extract_compact_case_features_from_nnunet(
+        case_id="case_edh",
+        is_normal=False,
+        pred_nii_path=pred_nii,
+        pred_npz_path=pred_npz,
+        gt_zyx=None,
+        spacing_zyx=(5.0, 0.5, 0.5),
+        voxel_vol_mm3=1.25,
+    )
+    assert int(np.count_nonzero(feat_default["mask_vote_zyx"] == 1)) == 8
+    assert int(np.count_nonzero(feat_default["mask_vote_zyx"] == 5)) == 16
+
+    # Explicit edh_sdh_voting="on" still merges EDH into SDH for A/B testing.
+    feat_on = extract_compact_case_features_from_nnunet(
+        case_id="case_edh",
+        is_normal=False,
+        pred_nii_path=pred_nii,
+        pred_npz_path=pred_npz,
+        gt_zyx=None,
+        spacing_zyx=(5.0, 0.5, 0.5),
+        voxel_vol_mm3=1.25,
+        edh_sdh_voting="on",
+    )
+    assert int(np.count_nonzero(feat_on["mask_vote_zyx"] == 1)) == 0
+    assert int(np.count_nonzero(feat_on["mask_vote_zyx"] == 5)) == 24

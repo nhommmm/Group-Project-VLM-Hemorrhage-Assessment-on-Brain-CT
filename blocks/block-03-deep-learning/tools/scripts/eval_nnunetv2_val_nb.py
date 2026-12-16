@@ -103,7 +103,7 @@ def extract_compact_case_features_from_nnunet(
     latency_s: float = 0.0,
     min_cc_voxels: int = 0,
     min_cc_mm3: float = 0.0,
-    edh_sdh_voting: str = "on",
+    edh_sdh_voting: str = "off",
     cleanup_raw_npz: bool = False,
 ) -> dict:
     """Extract compact slice/case arrays from one nnU-Net prediction and optionally delete raw .npz."""
@@ -356,7 +356,7 @@ def evaluate_nnunetv2_val_nb80(
     save_preds_npz: Path | None = None,
     min_cc_voxels: int = 0,
     min_cc_mm3: float = 0.0,
-    edh_sdh_voting: str = "on",
+    edh_sdh_voting: str = "off",
     cleanup_raw_npz: bool = False,
     disable_tta: bool = False,
     run_predict: bool = False,
@@ -551,7 +551,7 @@ def evaluate_nnunetv2_val_nb80(
     return payload
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate P5 nnU-Net v2 ResEnc M on Val + NB80.")
     parser.add_argument("--pred-dir", type=Path, required=True, help="Temporary SSD folder for nnU-Net predictions.")
     parser.add_argument("--output-json", type=Path, required=True)
@@ -565,8 +565,8 @@ def main() -> int:
     parser.add_argument(
         "--edh-sdh-voting",
         choices=("off", "on"),
-        default="on",
-        help="Toggle CLAIM EDH/SDH connected-component majority voting (default: on).",
+        default="off",
+        help="Toggle CLAIM EDH/SDH connected-component majority voting (default: off).",
     )
     parser.add_argument(
         "--cleanup-raw-npz",
@@ -596,6 +596,11 @@ def main() -> int:
     parser.add_argument("--fold", type=str, default="0")
     parser.add_argument("--nnunet-images-tr", type=Path, default=None)
     parser.add_argument("--timing-json", type=Path, default=None, help="Optional {case_id: latency_s} JSON map.")
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     timing_map = None

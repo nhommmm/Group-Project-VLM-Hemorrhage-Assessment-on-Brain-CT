@@ -142,12 +142,18 @@ def test_direction_a_spatial_aggregators():
     prob_high[10, 10] = 0.99
     prob_high[20, 20:39] = 0.50
     lp = spatial_lp_norm(prob_high, p=256.0)
-    assert np.isfinite(lp) and 0.99 <= lp <= 1.05
+    assert np.isfinite(lp) and 0.99 <= lp <= 1.0
     assert spatial_topk_mean(prob_high, k=20) == pytest.approx((0.99 + 19 * 0.50) / 20.0, rel=1e-5)
+
+    # Dense near-1.0 region previously exceeded 1.0 (e.g. 4096^(1/256) ~= 1.033); must be clipped to [0, 1].
+    prob_dense = np.full((64, 64), 0.9999, dtype=np.float32)
+    lp_dense = spatial_lp_norm(prob_dense, p=256.0)
+    assert np.isfinite(lp_dense) and 0.0 <= lp_dense <= 1.0
+    assert lp_dense == pytest.approx(1.0)
 
     prob_tiny = np.full((64, 64), 1e-5, dtype=np.float32)
     lp_tiny = spatial_lp_norm(prob_tiny, p=256.0)
-    assert np.isfinite(lp_tiny) and lp_tiny >= 1e-5
+    assert np.isfinite(lp_tiny) and 1e-5 <= lp_tiny <= 1.0
 
     assert spatial_lp_norm(np.zeros((16, 16), dtype=np.float32), p=256.0) == 0.0
 

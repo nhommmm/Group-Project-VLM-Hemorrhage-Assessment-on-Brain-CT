@@ -267,7 +267,7 @@ def _infer_seg_fast_dir_a(
             probs_6cls_list.append(probs.half().cpu().numpy())
 
             # Vectorized float64 L_256, top-20, and pre-threshold max prob over (B, 6, H*W) in Cls canonical order.
-            cls_ch = torch.cat([any_ich.unsqueeze(1), probs[:, seg_order]], dim=1).to(torch.float64)
+            cls_ch = torch.cat([any_ich.unsqueeze(1), probs[:, seg_order]], dim=1).to(torch.float64).clamp(0.0, 1.0)
             flat = cls_ch.flatten(2)
             m = flat.amax(dim=-1)
             scale = m.clamp_min(1e-30).unsqueeze(-1)
@@ -275,7 +275,7 @@ def _infer_seg_fast_dir_a(
                 m > 0.0,
                 m * (flat / scale).pow(256.0).sum(dim=-1).pow(1.0 / 256.0),
                 torch.zeros_like(m),
-            )
+            ).clamp(0.0, 1.0)
             top20 = torch.topk(flat, k=min(20, flat.shape[-1]), dim=-1).values.mean(dim=-1)
             lp_np = lp.cpu().numpy()
             top20_np = top20.cpu().numpy()

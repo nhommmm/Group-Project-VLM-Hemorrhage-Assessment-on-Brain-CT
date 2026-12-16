@@ -424,7 +424,7 @@ def _evaluate_p4_on_val_nb80(
                 cls_prob_chunks.append(cls_p.cpu().numpy().astype(np.float32))
 
                 # Direction A features in canonical Cls order via locked SEG_TO_CLS_SUBTYPE_IDX.
-                cls_ch = torch.cat([any_ich.unsqueeze(1), seg_p[:, SEG_TO_CLS_SUBTYPE_IDX]], dim=1).to(torch.float64)
+                cls_ch = torch.cat([any_ich.unsqueeze(1), seg_p[:, SEG_TO_CLS_SUBTYPE_IDX]], dim=1).to(torch.float64).clamp(0.0, 1.0)
                 flat = cls_ch.flatten(2)
                 m = flat.amax(dim=-1)
                 scale = m.clamp_min(1e-30).unsqueeze(-1)
@@ -432,7 +432,7 @@ def _evaluate_p4_on_val_nb80(
                     m > 0.0,
                     m * (flat / scale).pow(256.0).sum(dim=-1).pow(1.0 / 256.0),
                     torch.zeros_like(m),
-                )
+                ).clamp(0.0, 1.0)
                 top20 = torch.topk(flat, k=min(20, flat.shape[-1]), dim=-1).values.mean(dim=-1)
                 lp_chunks.append(lp.cpu().numpy().astype(np.float32))
                 top20_chunks.append(top20.cpu().numpy().astype(np.float32))

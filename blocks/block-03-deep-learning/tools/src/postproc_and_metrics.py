@@ -283,14 +283,20 @@ def adaptive_small_lesion_postproc(
 
 
 def spatial_lp_norm(prob_2d: np.ndarray, p: float = 256.0) -> float:
-    """Compute numerically stable PatchFCN L_p norm (sum prob^p)^(1/p) over a 2D map."""
+    """Compute numerically stable PatchFCN L_p norm (sum prob^p)^(1/p), clipped to [0.0, 1.0].
+
+    Note: Because clipped L_256 can saturate at 1.0 on large lesions, OOF logit-space gating
+    must use dir_a_top20 rather than dir_a_lp256.
+    """
     if prob_2d.size == 0:
         return 0.0
-    m = float(np.max(prob_2d))
+    clipped = np.clip(prob_2d.astype(np.float64, copy=False), 0.0, 1.0)
+    m = float(np.max(clipped))
     if m <= 0.0:
         return 0.0
-    scaled = prob_2d.astype(np.float64, copy=False) / m
-    return float(m * (np.sum(np.power(scaled, p)) ** (1.0 / float(p))))
+    scaled = clipped / m
+    val = m * (np.sum(np.power(scaled, p)) ** (1.0 / float(p)))
+    return float(np.clip(val, 0.0, 1.0))
 
 
 def spatial_topk_mean(prob_2d: np.ndarray, k: int = 20) -> float:

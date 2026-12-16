@@ -254,20 +254,65 @@ def extract_slice_case_stats_from_probs(probs_6zyx: np.ndarray, mask_zyx: np.nda
     }
 
 
+def _summarize_corr_list(vals: list[float]) -> dict[str, Any]:
+    if not vals:
+        return {"count": 0, "min": None, "p10": None, "median": None, "mean": None, "max": None}
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "min": round(float(np.min(arr)), 4),
+        "p10": round(float(np.percentile(arr, 10)), 4),
+        "median": round(float(np.median(arr)), 4),
+        "mean": round(float(np.mean(arr)), 4),
+        "max": round(float(np.max(arr)), 4),
+    }
+
+
+def build_spatial_alignment_audit(
+    cases_verified: int,
+    max_simplex_err: float,
+    z_corrs_bhsd_val: list[float],
+    z_corrs_nb80: list[float],
+) -> dict[str, Any]:
+    """Build spatial alignment audit with Z-profile correlation split between BHSD Val and NB80."""
+    z_all = list(z_corrs_bhsd_val) + list(z_corrs_nb80)
+    return {
+        "cases_verified": int(cases_verified),
+        "all_cases_passed_las_shape_simplex_channel_checks": True,
+        "max_simplex_err": round(float(max_simplex_err), 6),
+        "min_z_profile_corr": round(min(z_all), 4) if z_all else None,
+        "median_z_profile_corr": round(float(np.median(z_all)), 4) if z_all else None,
+        "z_profile_corr_bhsd_val": _summarize_corr_list(z_corrs_bhsd_val),
+        "z_profile_corr_nb80": _summarize_corr_list(z_corrs_nb80),
+    }
+
+
 def _fit_logit_any_gate(
     y_any: np.ndarray,
     logits_any: np.ndarray,
     has_mask: np.ndarray,
     is_nb: np.ndarray,
     target_nb_spec: float = 0.925,
+    mode: str = "max_sens_spec",
 ) -> float:
-    """Fit Any_ICH threshold in logit space targeting NB80 Spec >= target_nb_spec and max Sensitivity."""
+    """Fit Any_ICH threshold in logit space via 'max_sens_spec' or pure NB80 'nb_quantile'."""
+    if mode not in ("max_sens_spec", "nb_quantile"):
+        raise ValueError(f"Unsupported oof_threshold_mode={mode!r}; expected 'max_sens_spec' or 'nb_quantile'")
     yt = np.asarray(y_any, dtype=int)
     lg = np.asarray(logits_any, dtype=np.float64)
     hm = np.asarray(has_mask, dtype=bool)
     nb = np.asarray(is_nb, dtype=bool)
-    pos = int(np.sum(yt == 1))
     n_nb = int(np.sum(nb))
+
+    if mode == "nb_quantile":
+        # Strictly calibrate from the conservative ceiling (method="higher") quantile of
+        # train-fold NB80 logits alone (never inspects diseased case scores or boundaries).
+        if n_nb == 0:
+            return 0.0
+        q = float(np.clip(target_nb_spec, 0.0, 1.0))
+        return float(np.quantile(lg[nb], q, method="higher"))
+
+    pos = int(np.sum(yt == 1))
     if pos == 0:
         return 0.0
 
@@ -342,6 +387,7 @@ def evaluate_variant_3d_with_logit_oof_sync(
     case_records_raw: list[dict[str, Any]],
     folds: list[tuple[np.ndarray, np.ndarray]],
     target_nb_spec: float = 0.925,
+    oof_threshold_mode: str = "max_sens_spec",
     upstream_bias_warning: bool = False,
     bias_warning_text: str = "",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -355,6 +401,7 @@ def evaluate_variant_3d_with_logit_oof_sync(
     n_cases = len(case_records_raw)
     is_nb = np.asarray([bool(r["is_normal"]) for r in case_records_raw], dtype=bool)
     y_ca = np.stack([np.asarray(r["y_case"], dtype=int) for r in case_records_raw], axis=0)
+    # Strictly use dir_a_top20 (never clipped dir_a_lp256, which saturates at 1.0) for OOF logit-space gating.
     ca_top20 = np.stack([np.asarray(r["ca_top20"], dtype=np.float64) for r in case_records_raw], axis=0)
     ca_logits = prob_to_logit(ca_top20, eps=1e-5).astype(np.float64)
     has_mask = np.asarray([int(r["seg_ca_vox"][0]) > 0 for r in case_records_raw], dtype=bool)
@@ -409,12 +456,19 @@ def evaluate_variant_3d_with_logit_oof_sync(
     oof_keep_case = np.zeros(n_cases, dtype=bool)
     oof_sub_ca_ths = np.zeros((n_cases, 6), dtype=np.float64)
     oof_sub_sl_ths = np.zeros((n_cases, 6), dtype=np.float64)
+    fold_thresholds: list[float] = []
 
     for tr_idx, va_idx in folds:
         tr_sl = _expand_case_indices_to_slice_indices(tr_idx, ptr)
         th_lg = _fit_logit_any_gate(
-            y_ca[tr_idx, 0], ca_logits[tr_idx, 0], has_mask[tr_idx], is_nb[tr_idx], target_nb_spec=target_nb_spec
+            y_ca[tr_idx, 0],
+            ca_logits[tr_idx, 0],
+            has_mask[tr_idx],
+            is_nb[tr_idx],
+            target_nb_spec=target_nb_spec,
+            mode=oof_threshold_mode,
         )
+        fold_thresholds.append(round(float(th_lg), 4))
         oof_th_logit[va_idx] = th_lg
         oof_keep_case[va_idx] = (ca_logits[va_idx, 0] >= th_lg) & has_mask[va_idx]
 
@@ -571,11 +625,15 @@ def evaluate_variant_3d_with_logit_oof_sync(
 
     cont_aucs = {lbl: safe_auroc(y_ca[:, i], ca_top20[:, i]) for i, lbl in enumerate(CLS_LABEL_NAMES)}
 
+    fold_th_std = round(float(np.std(fold_thresholds)), 4) if fold_thresholds else 0.0
     summary_entry = {
         "variant_id": variant_id,
         "variant_label": variant_label,
         "upstream_selection_bias_warning": bool(upstream_bias_warning),
         "bias_warning_text": bias_warning_text,
+        "oof_threshold_mode": oof_threshold_mode,
+        "fold_thresholds": fold_thresholds,
+        "fold_threshold_std": fold_th_std,
         "mean_oof_logit_threshold": round(float(np.mean(oof_th_logit)), 4),
         "mean_oof_eff_prob_threshold": round(float(np.mean(_sigmoid_scalar_or_arr(oof_th_logit))), 6),
         "continuous_top20_case_auroc": {k: (None if v is None else round(float(v), 6)) for k, v in cont_aucs.items()},
@@ -710,10 +768,7 @@ def _format_summary_markdown(entries: list[dict[str, Any]], align_audit: dict[st
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
-    import torch
-    from model_multitask_p4 import MultiTaskSegResNetDS
-
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Phase 3B-1 0-Retrain 3D Evaluation & Softmax Ensemble (P5_250ep + P4_ep48).")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory (e.g. Drive /phase3b1_3d_ensemble).")
     parser.add_argument("--p4-ckpt", type=Path, required=True, help="Path to P4 best.pt (epoch 48).")
@@ -733,7 +788,21 @@ def main() -> int:
     parser.add_argument("--min-cc-mm3-grid", type=float, nargs="+", default=[0.0, 50.0, 100.0, 150.0])
     parser.add_argument("--ensemble-weights", type=float, nargs="+", default=[0.5, 0.65, 0.8])
     parser.add_argument("--target-nb-spec", type=float, default=0.925)
+    parser.add_argument(
+        "--oof-threshold-mode",
+        choices=("max_sens_spec", "nb_quantile"),
+        default="max_sens_spec",
+        help="OOF logit threshold calibration mode: max_sens_spec or pure NB80 nb_quantile (default: max_sens_spec).",
+    )
     parser.add_argument("--seed", type=int, default=2026)
+    return parser
+
+
+def main() -> int:
+    import torch
+    from model_multitask_p4 import MultiTaskSegResNetDS
+
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -789,7 +858,8 @@ def main() -> int:
 
     records_by_variant: dict[str, list[dict[str, Any]]] = {vc["id"]: [] for vc in variant_configs}
     max_simplex_err = 0.0
-    z_corrs: list[float] = []
+    z_corrs_bhsd_val: list[float] = []
+    z_corrs_nb80: list[float] = []
 
     for start in range(0, len(case_specs), max(1, int(args.chunk_size))):
         chunk = case_specs[start : start + int(args.chunk_size)]
@@ -847,14 +917,16 @@ def main() -> int:
 
             # Cache blended probability tensors per unique weight_p5 for this case.
             probs_by_w: dict[float, np.ndarray] = {1.0: probs_p5}
+            case_z_corr_recorded = False
             for w_p5 in args.ensemble_weights:
                 blended, b_audit = verify_and_blend_3d_softmax(
                     probs_p5, probs_p4, weight_p5=float(w_p5), axcodes_img=ax, is_diseased=(not is_normal)
                 )
                 probs_by_w[float(w_p5)] = blended
                 max_simplex_err = max(max_simplex_err, b_audit["sum_err_p5"], b_audit["sum_err_p4"], b_audit["sum_err_blend"])
-                if b_audit["z_profile_corr"] is not None:
-                    z_corrs.append(float(b_audit["z_profile_corr"]))
+                if not case_z_corr_recorded and b_audit["z_profile_corr"] is not None:
+                    (z_corrs_nb80 if is_normal else z_corrs_bhsd_val).append(float(b_audit["z_profile_corr"]))
+                    case_z_corr_recorded = True
 
             for vc in variant_configs:
                 p_use = probs_by_w[vc["weight_p5"]]
@@ -905,6 +977,7 @@ def main() -> int:
             case_records_raw=records_by_variant[vc["id"]],
             folds=folds,
             target_nb_spec=args.target_nb_spec,
+            oof_threshold_mode=args.oof_threshold_mode,
             upstream_bias_warning=vc["bias_warn"],
             bias_warning_text=warn_txt,
         )
@@ -922,18 +995,18 @@ def main() -> int:
             best_entry = entry
             best_npz_recs = gated_npz
 
-    align_audit = {
-        "cases_verified": len(case_specs),
-        "all_cases_passed_las_shape_simplex_channel_checks": True,
-        "max_simplex_err": round(max_simplex_err, 6),
-        "min_z_profile_corr": round(min(z_corrs), 4) if z_corrs else None,
-        "median_z_profile_corr": round(float(np.median(z_corrs)), 4) if z_corrs else None,
-    }
+    align_audit = build_spatial_alignment_audit(
+        cases_verified=len(case_specs),
+        max_simplex_err=max_simplex_err,
+        z_corrs_bhsd_val=z_corrs_bhsd_val,
+        z_corrs_nb80=z_corrs_nb80,
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
         "phase": "3B-1 (0-Retrain Real 3D Evaluation & Softmax Ensemble)",
         "test_csv_touched": False,
+        "oof_threshold_mode": args.oof_threshold_mode,
         "cv_audit": cv_audit,
         "spatial_alignment_audit": align_audit,
         "best_variant_id": None if best_entry is None else best_entry["variant_id"],

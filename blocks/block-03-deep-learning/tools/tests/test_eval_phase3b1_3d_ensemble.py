@@ -18,6 +18,9 @@ for _p in (TOOLS_SRC, TOOLS_SCRIPTS):
 from benchmark_p1_p2_p3 import build_patient_stratified_folds  # noqa: E402
 from eval_baseline_val_nb import CLS_LABEL_NAMES, prob_to_logit  # noqa: E402
 from eval_phase3b1_3d_ensemble import (  # noqa: E402
+    _fit_logit_any_gate,
+    build_arg_parser,
+    build_spatial_alignment_audit,
     evaluate_variant_3d_with_logit_oof_sync,
     extract_slice_case_stats_from_probs,
     logit_threshold_sensitivity_sweep,
@@ -222,3 +225,80 @@ def test_logit_space_sync_gate_oof_and_sensitivity_stays_in_open_0_1() -> None:
     assert entry["go_nogo_gates_phase3"]["dice_gate_basis"] == "exact"
     assert len(entry["oof_logit_sync_3d_eval"]["per_case_metrics"]) == 10
     assert len(entry["oof_logit_sync_3d_eval"]["nb80_fp_vol_ml"]) == 20
+    assert entry["oof_threshold_mode"] == "max_sens_spec"
+    assert len(entry["fold_thresholds"]) == 5
+    assert entry["fold_threshold_std"] == pytest.approx(float(np.std(entry["fold_thresholds"])), abs=1e-4)
+
+    entry_nbq, _ = evaluate_variant_3d_with_logit_oof_sync(
+        "test_v_nbq",
+        "Test Variant NB Quantile",
+        recs_raw,
+        folds,
+        target_nb_spec=0.925,
+        oof_threshold_mode="nb_quantile",
+    )
+    assert entry_nbq["oof_threshold_mode"] == "nb_quantile"
+    assert len(entry_nbq["fold_thresholds"]) == 5
+    assert entry_nbq["fold_threshold_std"] == pytest.approx(float(np.std(entry_nbq["fold_thresholds"])), abs=1e-4)
+
+
+def test_lp256_clipped_in_extract_stats_and_nb_quantile_ignores_diseased_boundary() -> None:
+    """dir_a_lp256 stays strictly in [0, 1] on large dense lesions; nb_quantile never looks at diseased logits."""
+    # 1. Dense high-prob 3D lesion: raw unclipped L_256 would exceed 1.03, must be clipped to [0.0, 1.0].
+    probs = np.zeros((6, 3, 64, 64), dtype=np.float32)
+    probs[0] = 1.0
+    probs[0, 1:3, 8:56, 8:56] = 1e-4
+    probs[2, 1:3, 8:56, 8:56] = 1.0 - 1e-4
+    mask = probs_6zyx_to_3d_mask(probs, voxel_vol_mm3=1.0, min_cc_mm3=0.0, edh_sdh_voting="off")
+    stats = extract_slice_case_stats_from_probs(probs, mask)
+    assert np.all((stats["sl_lp256"] >= 0.0) & (stats["sl_lp256"] <= 1.0))
+    assert np.all((stats["ca_lp256"] >= 0.0) & (stats["ca_lp256"] <= 1.0))
+
+    # 2. nb_quantile uses ONLY train-fold NB80 logits -> invariant to diseased scores & avoids Fold-3 jump.
+    nb_logits = np.linspace(-2.0, 0.8, 64, dtype=np.float64)
+    y_any = np.array([1] * 10 + [0] * 64, dtype=int)
+    is_nb = np.array([False] * 10 + [True] * 64, dtype=bool)
+    has_mask = np.ones(74, dtype=bool)
+
+    dis_low = np.concatenate([np.array([0.68, 1.13]), np.full(8, 3.0)])
+    dis_high = np.full(10, 2.36)  # mimics Fold 3 when low diseased cases move to val!
+
+    lg_with_low = np.concatenate([dis_low, nb_logits])
+    lg_without_low = np.concatenate([dis_high, nb_logits])
+
+    th_ms_low = _fit_logit_any_gate(y_any, lg_with_low, has_mask, is_nb, target_nb_spec=0.925, mode="max_sens_spec")
+    th_ms_high = _fit_logit_any_gate(y_any, lg_without_low, has_mask, is_nb, target_nb_spec=0.925, mode="max_sens_spec")
+    assert th_ms_high > th_ms_low + 1.0  # max_sens_spec jumps onto the diseased boundary
+
+    th_nq_low = _fit_logit_any_gate(y_any, lg_with_low, has_mask, is_nb, target_nb_spec=0.925, mode="nb_quantile")
+    th_nq_high = _fit_logit_any_gate(y_any, lg_without_low, has_mask, is_nb, target_nb_spec=0.925, mode="nb_quantile")
+    expected_q_higher = float(np.quantile(nb_logits, 0.925, method="higher"))
+    expected_q_linear = float(np.quantile(nb_logits, 0.925, method="linear"))
+    assert expected_q_higher > expected_q_linear  # non-integer quantile index distinguishes higher vs linear
+    assert th_nq_low == pytest.approx(expected_q_higher)
+    assert th_nq_high == pytest.approx(expected_q_higher)  # strictly invariant to diseased scores!
+
+    # 3. CLI parser exposes --oof-threshold-mode {max_sens_spec, nb_quantile}.
+    parser = build_arg_parser()
+    a_def = parser.parse_args(["--out-dir", "o", "--p4-ckpt", "p.pt", "--nnunet-images-tr", "img"])
+    assert a_def.oof_threshold_mode == "max_sens_spec"
+    a_nq = parser.parse_args(
+        ["--out-dir", "o", "--p4-ckpt", "p.pt", "--nnunet-images-tr", "img", "--oof-threshold-mode", "nb_quantile"]
+    )
+    assert a_nq.oof_threshold_mode == "nb_quantile"
+
+
+def test_spatial_alignment_audit_splits_bhsd_val_and_nb80() -> None:
+    """spatial_alignment_audit must report z_profile_corr_bhsd_val and z_profile_corr_nb80 separately."""
+    audit = build_spatial_alignment_audit(
+        cases_verified=108,
+        max_simplex_err=0.0,
+        z_corrs_bhsd_val=[0.70, 0.80, 0.90],
+        z_corrs_nb80=[-0.40, 0.0, 0.10, 0.20],
+    )
+    assert audit["z_profile_corr_bhsd_val"]["count"] == 3
+    assert audit["z_profile_corr_bhsd_val"]["median"] == pytest.approx(0.8)
+    assert audit["z_profile_corr_bhsd_val"]["min"] == pytest.approx(0.7)
+    assert audit["z_profile_corr_nb80"]["count"] == 4
+    assert audit["z_profile_corr_nb80"]["min"] == pytest.approx(-0.4)
+    assert audit["z_profile_corr_nb80"]["median"] == pytest.approx(0.05)
