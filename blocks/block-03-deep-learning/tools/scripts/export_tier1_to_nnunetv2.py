@@ -245,6 +245,7 @@ def export_tier1_to_nnunetv2(
         "labels": dict(NNUNET_LABELS),
         "numTraining": total_cases,
         "file_ending": ".nii.gz",
+        "overwrite_image_reader_writer": "NibabelIO",
     }
     (dataset_dir / "dataset.json").write_text(json.dumps(dataset_json, indent=2) + "\n", encoding="utf-8")
 

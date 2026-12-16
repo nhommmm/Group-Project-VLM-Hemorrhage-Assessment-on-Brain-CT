@@ -177,6 +177,7 @@ def test_export_tier1_to_nnunetv2_dataset_json_and_locked_splits(tmp_path: Path)
     assert ds_json["labels"] == {"background": 0, "EDH": 1, "IPH": 2, "IVH": 3, "SAH": 4, "SDH": 5}
     assert ds_json["numTraining"] == 5
     assert ds_json["file_ending"] == ".nii.gz"
+    assert ds_json["overwrite_image_reader_writer"] == "NibabelIO"
 
     splits = json.loads((nn_pre / "Dataset501_BHSD_Tier1" / "splits_final.json").read_text(encoding="utf-8"))
     assert len(splits) == 1
