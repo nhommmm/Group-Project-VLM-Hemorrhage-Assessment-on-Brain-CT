@@ -103,9 +103,12 @@ def extract_compact_case_features_from_nnunet(
     latency_s: float = 0.0,
     min_cc_voxels: int = 0,
     min_cc_mm3: float = 0.0,
+    edh_sdh_voting: str = "on",
     cleanup_raw_npz: bool = False,
 ) -> dict:
     """Extract compact slice/case arrays from one nnU-Net prediction and optionally delete raw .npz."""
+    if edh_sdh_voting not in ("off", "on"):
+        raise ValueError(f"Unsupported edh_sdh_voting={edh_sdh_voting!r}; expected 'off' or 'on'")
     if not pred_nii_path.exists():
         raise FileNotFoundError(f"Missing nnU-Net predicted mask: {pred_nii_path}")
     if not pred_npz_path.exists():
@@ -140,7 +143,11 @@ def extract_compact_case_features_from_nnunet(
     else:
         pred_filtered = pred_zyx
 
-    mask_vote_zyx = claim_edh_sdh_cc_majority_voting(pred_filtered)
+    mask_vote_zyx = (
+        claim_edh_sdh_cc_majority_voting(pred_filtered)
+        if edh_sdh_voting == "on"
+        else pred_filtered.copy()
+    )
 
     # Slice-level spatial stats in canonical CLS_LABEL_NAMES order using locked SEG_TO_CLS_SUBTYPE_IDX.
     ich_prob = np.clip(1.0 - probs_6zyx[0], 0.0, 1.0)
@@ -349,6 +356,7 @@ def evaluate_nnunetv2_val_nb80(
     save_preds_npz: Path | None = None,
     min_cc_voxels: int = 0,
     min_cc_mm3: float = 0.0,
+    edh_sdh_voting: str = "on",
     cleanup_raw_npz: bool = False,
     disable_tta: bool = False,
     run_predict: bool = False,
@@ -410,6 +418,7 @@ def evaluate_nnunetv2_val_nb80(
                 latency_s=lat_s,
                 min_cc_voxels=min_cc_voxels,
                 min_cc_mm3=min_cc_mm3,
+                edh_sdh_voting=edh_sdh_voting,
                 cleanup_raw_npz=cleanup_raw_npz,
             )
             extracted.append(item)
@@ -526,6 +535,7 @@ def evaluate_nnunetv2_val_nb80(
             "cleanup_raw_npz": bool(cleanup_raw_npz),
             "min_cc_voxels": int(min_cc_voxels),
             "min_cc_mm3": float(min_cc_mm3),
+            "edh_sdh_voting": edh_sdh_voting,
         },
         "total_cases": len(extracted),
         "p5_nnunetv2_mask_gt0": rep_mask_gt0,
@@ -552,6 +562,12 @@ def main() -> int:
     parser.add_argument("--raw-bhsd-dir", type=Path, default=DEFAULT_RAW_BHSD)
     parser.add_argument("--min-cc-voxels", type=int, default=0)
     parser.add_argument("--min-cc-mm3", type=float, default=0.0)
+    parser.add_argument(
+        "--edh-sdh-voting",
+        choices=("off", "on"),
+        default="on",
+        help="Toggle CLAIM EDH/SDH connected-component majority voting (default: on).",
+    )
     parser.add_argument(
         "--cleanup-raw-npz",
         action="store_true",
@@ -596,6 +612,7 @@ def main() -> int:
         save_preds_npz=args.save_preds,
         min_cc_voxels=args.min_cc_voxels,
         min_cc_mm3=args.min_cc_mm3,
+        edh_sdh_voting=args.edh_sdh_voting,
         cleanup_raw_npz=args.cleanup_raw_npz,
         disable_tta=args.disable_tta,
         run_predict=args.run_predict,

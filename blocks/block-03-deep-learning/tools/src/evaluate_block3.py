@@ -738,6 +738,19 @@ def evaluate_cohort(
         "peak_vram_gb": None if peak_vram_gb is None else round(float(peak_vram_gb), 3),
     }
 
+    per_case_metrics = [
+        {
+            "case_id": r["case_id"],
+            "gt_vol_ml": r["gt_vol_ml"],
+            "pred_vol_ml": r["pred_vol_ml"],
+            "whole_ich_dice": r["whole_ich_dice_3d"],
+            "size_bucket": r["size_bucket"],
+            "per_subtype_dice": dict(r["subtype_dice"]),
+        }
+        for r in diseased_rows
+    ]
+    nb80_fp_vol_ml = {r["case_id"]: r["pred_vol_ml"] for r in normal_rows}
+
     report = {
         "model_name": model_name,
         "model_version": model_version,
@@ -746,6 +759,8 @@ def evaluate_cohort(
         "group_b_5subtype": group_b,
         "group_c_classification": group_c,
         "group_d_consistency_and_system": group_d,
+        "per_case_metrics": per_case_metrics,
+        "nb80_fp_vol_ml": nb80_fp_vol_ml,
     }
     report["go_nogo_gates"] = evaluate_go_nogo_gates(report)
     return report
