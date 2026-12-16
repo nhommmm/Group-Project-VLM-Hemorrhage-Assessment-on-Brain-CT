@@ -60,6 +60,7 @@ from eval_nnunetv2_val_nb import (  # noqa: E402
     _load_val_nb80_case_specs,
     _run_nnunetv2_predict_chunk,
     align_nnunet_probs_to_zyx,
+    build_nnunetv2_predict_cmd,
 )
 from evaluate_block3 import CaseEvalRecord, evaluate_cohort  # noqa: E402
 from model_multitask_p4 import (  # noqa: E402
@@ -82,6 +83,9 @@ from postproc_and_metrics import (  # noqa: E402
 
 # Exact 6-channel BHSD Seg order shared by both P5 nnU-Net v2 and P4 MultiTaskSegResNetDS.
 EXPECTED_SEG_CHANNELS: tuple[str, ...] = ("Background", "EDH", "IPH", "IVH", "SAH", "SDH")
+# Strictly lock nnUNetv2_predict to checkpoint_final.pth (NEVER checkpoint_best.pth) to prevent
+# upstream selection bias on the 108 fold_0.val cases.
+LOCKED_NNUNET_CHECKPOINT: str = "checkpoint_final.pth"
 LOGIT_PERTURB_DELTAS: tuple[float, ...] = (-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5)
 SUBTYPES_4_NO_EDH: tuple[str, ...] = ("SDH", "SAH", "IPH", "IVH")
 SUBTYPES_5: tuple[str, ...] = ("EDH", "SDH", "SAH", "IPH", "IVH")
@@ -273,11 +277,13 @@ def build_spatial_alignment_audit(
     max_simplex_err: float,
     z_corrs_bhsd_val: list[float],
     z_corrs_nb80: list[float],
+    pure_p5_only: bool = False,
 ) -> dict[str, Any]:
     """Build spatial alignment audit with Z-profile correlation split between BHSD Val and NB80."""
     z_all = list(z_corrs_bhsd_val) + list(z_corrs_nb80)
     return {
         "cases_verified": int(cases_verified),
+        "pure_p5_only": bool(pure_p5_only),
         "all_cases_passed_las_shape_simplex_channel_checks": True,
         "max_simplex_err": round(float(max_simplex_err), 6),
         "min_z_profile_corr": round(min(z_all), 4) if z_all else None,
@@ -285,6 +291,124 @@ def build_spatial_alignment_audit(
         "z_profile_corr_bhsd_val": _summarize_corr_list(z_corrs_bhsd_val),
         "z_profile_corr_nb80": _summarize_corr_list(z_corrs_nb80),
     }
+
+
+def build_variant_configs(
+    min_cc_mm3_grid: list[float],
+    ensemble_weights: list[float],
+    pure_p5_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Track A (Pure P5) and optional Track B (P5+P4 3D Softmax Ensemble) variant configs."""
+    variant_configs: list[dict[str, Any]] = []
+    if pure_p5_only:
+        for mcc in min_cc_mm3_grid:
+            vid = f"TrackA_P5_voteoff_cc{int(mcc)}"
+            variant_configs.append(
+                {
+                    "id": vid,
+                    "label": f"Track A (Pure P5 noTTA, vote=off, min_cc={int(mcc)}mm3)",
+                    "weight_p5": 1.0,
+                    "voting": "off",
+                    "min_cc_mm3": float(mcc),
+                    "bias_warn": False,
+                }
+            )
+        return variant_configs
+
+    # Track A: A/B voting off vs on at min_cc=0, plus min_cc grid with voting=off (and voting=on at 50mm3).
+    for v_mode in ("off", "on"):
+        for mcc in min_cc_mm3_grid:
+            if v_mode == "on" and mcc not in (0.0, 50.0):
+                continue
+            vid = f"TrackA_P5_vote{v_mode}_cc{int(mcc)}"
+            variant_configs.append(
+                {
+                    "id": vid,
+                    "label": f"Track A (Pure P5_250ep noTTA, vote={v_mode}, min_cc={int(mcc)}mm3)",
+                    "weight_p5": 1.0,
+                    "voting": v_mode,
+                    "min_cc_mm3": float(mcc),
+                    "bias_warn": False,
+                }
+            )
+    # Track B: 3D Softmax Ensemble w in {0.5, 0.65, 0.8}, voting=off, min_cc_mm3 grid.
+    for w_p5 in ensemble_weights:
+        w_tag = int(round(w_p5 * 100))
+        for mcc in min_cc_mm3_grid:
+            vid = f"TrackB_Ens_w{w_tag}_voteoff_cc{int(mcc)}"
+            variant_configs.append(
+                {
+                    "id": vid,
+                    "label": f"Track B (3D Ensemble {w_p5:.2f}*P5 + {1-w_p5:.2f}*P4, vote=off, min_cc={int(mcc)}mm3)",
+                    "weight_p5": float(w_p5),
+                    "voting": "off",
+                    "min_cc_mm3": float(mcc),
+                    "bias_warn": True,
+                }
+            )
+    return variant_configs
+
+
+def evaluate_variants_across_modes(
+    variant_configs: list[dict[str, Any]],
+    records_by_variant: dict[str, list[dict[str, Any]]],
+    folds: list[tuple[np.ndarray, np.ndarray]],
+    target_nb_spec: float = 0.925,
+    oof_threshold_mode: str = "max_sens_spec",
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]] | None]:
+    """Evaluate all variants across one or both OOF threshold modes in a single pass over cached 3D masks."""
+    if oof_threshold_mode == "both":
+        modes: tuple[str, ...] = ("nb_quantile", "max_sens_spec")
+    elif oof_threshold_mode in ("max_sens_spec", "nb_quantile"):
+        modes = (oof_threshold_mode,)
+    else:
+        raise ValueError(
+            f"Unsupported oof_threshold_mode={oof_threshold_mode!r}; expected 'max_sens_spec', 'nb_quantile', or 'both'"
+        )
+
+    entries: list[dict[str, Any]] = []
+    best_entry: dict[str, Any] | None = None
+    best_npz_recs: list[dict[str, Any]] | None = None
+    best_rank_key: tuple[int, float, float] | None = None
+
+    for vc in variant_configs:
+        warn_txt = (
+            "WARNING: Track B uses P4 best.pt (epoch 48) which has upstream checkpoint selection bias on Val+NB80."
+            if vc["bias_warn"]
+            else ""
+        )
+        for mode in modes:
+            vid = vc["id"] if len(modes) == 1 else f"{vc['id']}__{mode}"
+            vlabel = vc["label"] if len(modes) == 1 else f"{vc['label']} [{mode}]"
+            entry, gated_npz = evaluate_variant_3d_with_logit_oof_sync(
+                variant_id=vid,
+                variant_label=vlabel,
+                case_records_raw=records_by_variant[vc["id"]],
+                folds=folds,
+                target_nb_spec=target_nb_spec,
+                oof_threshold_mode=mode,
+                upstream_bias_warning=vc["bias_warn"],
+                bias_warning_text=warn_txt,
+            )
+            entries.append(entry)
+
+            # Rank by: (1) all_required_passed, (2) Whole-ICH Dice, (3) EDH Global Dice.
+            g_rep = entry["oof_logit_sync_3d_eval"]
+            rk = (
+                int(entry["go_nogo_gates_phase3"]["all_required_passed"]),
+                float(g_rep["group_a_whole_ich"]["diseased"]["dice"]["mean"] or 0.0),
+                float(g_rep["group_b_5subtype"]["per_subtype"]["EDH"]["global_3d_dice"] or 0.0),
+            )
+            if best_rank_key is None or rk > best_rank_key:
+                best_rank_key = rk
+                best_entry = entry
+                best_npz_recs = gated_npz
+
+    vids = [e["variant_id"] for e in entries]
+    if len(vids) != len(set(vids)):
+        raise ValueError(f"Duplicate variant_id detected across OOF evaluation entries: {vids}")
+
+    return entries, best_entry, best_npz_recs
 
 
 def _fit_logit_any_gate(
@@ -769,9 +893,19 @@ def _format_summary_markdown(entries: list[dict[str, Any]], align_audit: dict[st
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Phase 3B-1 0-Retrain 3D Evaluation & Softmax Ensemble (P5_250ep + P4_ep48).")
+    parser = argparse.ArgumentParser(description="Phase 3B-1/3B-2 Real 3D Evaluation & Optional Softmax Ensemble.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory (e.g. Drive /phase3b1_3d_ensemble).")
-    parser.add_argument("--p4-ckpt", type=Path, required=True, help="Path to P4 best.pt (epoch 48).")
+    parser.add_argument(
+        "--p4-ckpt",
+        type=Path,
+        default=None,
+        help="Path to P4 best.pt (required unless --pure-p5-only is set).",
+    )
+    parser.add_argument(
+        "--pure-p5-only",
+        action="store_true",
+        help="Run Track A Pure P5 (vote=off, 0 P4 bias) only without loading P4 checkpoint or running Track B.",
+    )
     parser.add_argument("--nnunet-images-tr", type=Path, required=True, help="Path to $nnUNet_raw/Dataset501_BHSD_Tier1/imagesTr.")
     parser.add_argument("--tmp-work-dir", type=Path, default=Path("/content/p3b1_tmp_work"))
     parser.add_argument("--block3-root", type=Path, default=BLOCK3_ROOT)
@@ -790,27 +924,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-nb-spec", type=float, default=0.925)
     parser.add_argument(
         "--oof-threshold-mode",
-        choices=("max_sens_spec", "nb_quantile"),
+        choices=("max_sens_spec", "nb_quantile", "both"),
         default="max_sens_spec",
-        help="OOF logit threshold calibration mode: max_sens_spec or pure NB80 nb_quantile (default: max_sens_spec).",
+        help="OOF logit threshold calibration mode: max_sens_spec, nb_quantile, or both (default: max_sens_spec).",
     )
     parser.add_argument("--seed", type=int, default=2026)
     return parser
 
 
 def main() -> int:
-    import torch
-    from model_multitask_p4 import MultiTaskSegResNetDS
-
     parser = build_arg_parser()
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    p4_model = MultiTaskSegResNetDS(in_channels=9, out_channels=6, init_filters=32, dsdepth=3).to(device).eval()
-    ckpt = torch.load(args.p4_ckpt, map_location=device, weights_only=False)
-    state_dict = ckpt["model_state"] if isinstance(ckpt, dict) and "model_state" in ckpt else ckpt
-    p4_model.load_state_dict(state_dict, strict=True)
-    print(f"Loaded P4 checkpoint from {args.p4_ckpt} on {device}")
+    device = None
+    p4_model = None
+    if not args.pure_p5_only:
+        if args.p4_ckpt is None:
+            parser.error("--p4-ckpt is required unless --pure-p5-only is set")
+        import torch
+        from model_multitask_p4 import MultiTaskSegResNetDS
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        p4_model = MultiTaskSegResNetDS(in_channels=9, out_channels=6, init_filters=32, dsdepth=3).to(device).eval()
+        ckpt = torch.load(args.p4_ckpt, map_location=device, weights_only=False)
+        state_dict = ckpt["model_state"] if isinstance(ckpt, dict) and "model_state" in ckpt else ckpt
+        p4_model.load_state_dict(state_dict, strict=True)
+        print(f"Loaded P4 checkpoint from {args.p4_ckpt} on {device}")
+    else:
+        print(f"Running Pure P5 mode (--pure-p5-only, 0 P4 bias) for trainer={args.trainer}")
 
     case_specs = _load_val_nb80_case_specs(args.val_manifest, args.nb_val_manifest, args.raw_bhsd_dir, args.block3_root)
     assert len(case_specs) == 108, f"Expected 108 Val+NB80 cases, got {len(case_specs)}"
@@ -822,39 +963,11 @@ def main() -> int:
     pred_tmp.mkdir(parents=True, exist_ok=True)
     masks_cache.mkdir(parents=True, exist_ok=True)
 
-    # Define Track A (pure P5_250ep noTTA) and Track B (3D Softmax Ensemble w*P5 + (1-w)*P4) variants.
-    variant_configs: list[dict[str, Any]] = []
-    # Track A: A/B voting off vs on at min_cc=0, plus min_cc grid with voting=off (and voting=on at 50mm3).
-    for v_mode in ("off", "on"):
-        for mcc in args.min_cc_mm3_grid:
-            if v_mode == "on" and mcc not in (0.0, 50.0):
-                continue
-            vid = f"TrackA_P5_vote{v_mode}_cc{int(mcc)}"
-            variant_configs.append(
-                {
-                    "id": vid,
-                    "label": f"Track A (Pure P5_250ep noTTA, vote={v_mode}, min_cc={int(mcc)}mm3)",
-                    "weight_p5": 1.0,
-                    "voting": v_mode,
-                    "min_cc_mm3": float(mcc),
-                    "bias_warn": False,
-                }
-            )
-    # Track B: 3D Softmax Ensemble w in {0.5, 0.65, 0.8}, voting=off, min_cc_mm3 grid.
-    for w_p5 in args.ensemble_weights:
-        w_tag = int(round(w_p5 * 100))
-        for mcc in args.min_cc_mm3_grid:
-            vid = f"TrackB_Ens_w{w_tag}_voteoff_cc{int(mcc)}"
-            variant_configs.append(
-                {
-                    "id": vid,
-                    "label": f"Track B (3D Ensemble {w_p5:.2f}*P5 + {1-w_p5:.2f}*P4, vote=off, min_cc={int(mcc)}mm3)",
-                    "weight_p5": float(w_p5),
-                    "voting": "off",
-                    "min_cc_mm3": float(mcc),
-                    "bias_warn": True,
-                }
-            )
+    variant_configs = build_variant_configs(
+        min_cc_mm3_grid=args.min_cc_mm3_grid,
+        ensemble_weights=args.ensemble_weights,
+        pure_p5_only=bool(args.pure_p5_only),
+    )
 
     records_by_variant: dict[str, list[dict[str, Any]]] = {vc["id"]: [] for vc in variant_configs}
     max_simplex_err = 0.0
@@ -872,8 +985,9 @@ def main() -> int:
             plans=args.plans,
             trainer=args.trainer,
             fold=args.fold,
-            disable_tta=True,  # Strictly noTTA for 3B-1 (2.5x faster & preserves small lesions).
+            disable_tta=True,  # Strictly noTTA for 3B-1/3B-2 (2.5x faster & preserves small lesions).
             nnunet_images_tr=args.nnunet_images_tr,
+            checkpoint_name=LOCKED_NNUNET_CHECKPOINT,
         )
 
         for spec in chunk:
@@ -910,23 +1024,32 @@ def main() -> int:
             raw_npz_path.unlink(missing_ok=True)
             (pred_tmp / f"{cid}.nii.gz").unlink(missing_ok=True)
 
-            # Run P4_ep48 once per case and align to P5's exact 3D voxel grid.
-            probs_p4, p4_lat = _infer_p4_probs_6zyx_for_case(
-                p4_model, img_nii, device, batch_size=args.p4_batch_size, use_tta=True
-            )
-
-            # Cache blended probability tensors per unique weight_p5 for this case.
+            # Cache probability tensors per unique weight_p5 for this case.
             probs_by_w: dict[float, np.ndarray] = {1.0: probs_p5}
-            case_z_corr_recorded = False
-            for w_p5 in args.ensemble_weights:
-                blended, b_audit = verify_and_blend_3d_softmax(
-                    probs_p5, probs_p4, weight_p5=float(w_p5), axcodes_img=ax, is_diseased=(not is_normal)
+            p4_lat = 0.0
+            if args.pure_p5_only:
+                if not np.all(np.isfinite(probs_p5)):
+                    raise ValueError(f"Non-finite (NaN/Inf) P5 probabilities detected for {cid}.")
+                sum_err_p5 = float(np.max(np.abs(np.sum(probs_p5, axis=0) - 1.0)))
+                if sum_err_p5 > 1e-2:
+                    raise ValueError(f"P5 probability simplex violation for {cid}: max_err={sum_err_p5:.5f}")
+                max_simplex_err = max(max_simplex_err, sum_err_p5)
+            else:
+                # Run P4_ep48 once per case and align to P5's exact 3D voxel grid.
+                probs_p4, p4_lat = _infer_p4_probs_6zyx_for_case(
+                    p4_model, img_nii, device, batch_size=args.p4_batch_size, use_tta=True
                 )
-                probs_by_w[float(w_p5)] = blended
-                max_simplex_err = max(max_simplex_err, b_audit["sum_err_p5"], b_audit["sum_err_p4"], b_audit["sum_err_blend"])
-                if not case_z_corr_recorded and b_audit["z_profile_corr"] is not None:
-                    (z_corrs_nb80 if is_normal else z_corrs_bhsd_val).append(float(b_audit["z_profile_corr"]))
-                    case_z_corr_recorded = True
+                case_z_corr_recorded = False
+                for w_p5 in args.ensemble_weights:
+                    blended, b_audit = verify_and_blend_3d_softmax(
+                        probs_p5, probs_p4, weight_p5=float(w_p5), axcodes_img=ax, is_diseased=(not is_normal)
+                    )
+                    probs_by_w[float(w_p5)] = blended
+                    max_simplex_err = max(max_simplex_err, b_audit["sum_err_p5"], b_audit["sum_err_p4"], b_audit["sum_err_blend"])
+                    if not case_z_corr_recorded and b_audit["z_profile_corr"] is not None:
+                        (z_corrs_nb80 if is_normal else z_corrs_bhsd_val).append(float(b_audit["z_profile_corr"]))
+                        case_z_corr_recorded = True
+                del probs_p4
 
             for vc in variant_configs:
                 p_use = probs_by_w[vc["weight_p5"]]
@@ -953,58 +1076,40 @@ def main() -> int:
                     }
                 )
 
-            del probs_by_w, probs_p5, probs_p4
+            del probs_by_w, probs_p5
 
     # Stratified Group 5-Fold OOF CV by patient_id.
     cids_arr = np.asarray([s["case_id"] for s in case_specs])
     is_nb_arr = np.asarray([bool(s["is_normal"]) for s in case_specs], dtype=bool)
     folds, cv_audit = build_patient_stratified_folds(cids_arr, is_nb_arr, n_splits=5, seed=args.seed)
 
-    entries: list[dict[str, Any]] = []
-    best_entry: dict[str, Any] | None = None
-    best_npz_recs: list[dict[str, Any]] | None = None
-    best_rank_key: tuple[int, float, float] | None = None
-
-    for vc in variant_configs:
-        warn_txt = (
-            "WARNING: Track B uses P4 best.pt (epoch 48) which has upstream checkpoint selection bias on Val+NB80."
-            if vc["bias_warn"]
-            else ""
-        )
-        entry, gated_npz = evaluate_variant_3d_with_logit_oof_sync(
-            variant_id=vc["id"],
-            variant_label=vc["label"],
-            case_records_raw=records_by_variant[vc["id"]],
-            folds=folds,
-            target_nb_spec=args.target_nb_spec,
-            oof_threshold_mode=args.oof_threshold_mode,
-            upstream_bias_warning=vc["bias_warn"],
-            bias_warning_text=warn_txt,
-        )
-        entries.append(entry)
-
-        # Rank by: (1) all_required_passed, (2) Whole-ICH Dice, (3) EDH Global Dice.
-        g_rep = entry["oof_logit_sync_3d_eval"]
-        rk = (
-            int(entry["go_nogo_gates_phase3"]["all_required_passed"]),
-            float(g_rep["group_a_whole_ich"]["diseased"]["dice"]["mean"] or 0.0),
-            float(g_rep["group_b_5subtype"]["per_subtype"]["EDH"]["global_3d_dice"] or 0.0),
-        )
-        if best_rank_key is None or rk > best_rank_key:
-            best_rank_key = rk
-            best_entry = entry
-            best_npz_recs = gated_npz
+    entries, best_entry, best_npz_recs = evaluate_variants_across_modes(
+        variant_configs=variant_configs,
+        records_by_variant=records_by_variant,
+        folds=folds,
+        target_nb_spec=args.target_nb_spec,
+        oof_threshold_mode=args.oof_threshold_mode,
+    )
 
     align_audit = build_spatial_alignment_audit(
         cases_verified=len(case_specs),
         max_simplex_err=max_simplex_err,
         z_corrs_bhsd_val=z_corrs_bhsd_val,
         z_corrs_nb80=z_corrs_nb80,
+        pure_p5_only=bool(args.pure_p5_only),
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    phase_label = (
+        f"3B-2 (Pure P5 3D Evaluation, trainer={args.trainer}, 0 P4 bias)"
+        if args.pure_p5_only
+        else "3B-1 (0-Retrain Real 3D Evaluation & Softmax Ensemble)"
+    )
     summary_payload = {
-        "phase": "3B-1 (0-Retrain Real 3D Evaluation & Softmax Ensemble)",
+        "phase": phase_label,
+        "trainer": args.trainer,
+        "checkpoint_name": LOCKED_NNUNET_CHECKPOINT,
+        "pure_p5_only": bool(args.pure_p5_only),
         "test_csv_touched": False,
         "oof_threshold_mode": args.oof_threshold_mode,
         "cv_audit": cv_audit,
@@ -1021,8 +1126,8 @@ def main() -> int:
 
     # Compact CSV table.
     csv_cols = [
-        "variant_id", "bias_warn", "raw_whole_dice", "raw_edh_dice", "raw_nb80_seg_spec",
-        "oof_whole_dice", "oof_mae_ml", "oof_edh_dice", "oof_case_any_sens", "oof_missed_count",
+        "variant_id", "oof_threshold_mode", "fold_threshold_std", "bias_warn", "raw_whole_dice", "raw_edh_dice",
+        "raw_nb80_seg_spec", "oof_whole_dice", "oof_mae_ml", "oof_edh_dice", "oof_case_any_sens", "oof_missed_count",
         "oof_nb80_cls_spec", "oof_nb80_seg_spec", "oof_case_agree", "oof_slice_agree",
         "oof_case_kappa", "latency_mean_s", "all_9_gates_passed",
     ]
@@ -1035,6 +1140,8 @@ def main() -> int:
             w.writerow(
                 {
                     "variant_id": e["variant_id"],
+                    "oof_threshold_mode": e["oof_threshold_mode"],
+                    "fold_threshold_std": e["fold_threshold_std"],
                     "bias_warn": e["upstream_selection_bias_warning"],
                     "raw_whole_dice": rr["group_a_whole_ich"]["diseased"]["dice"]["mean"],
                     "raw_edh_dice": rr["group_b_5subtype"]["per_subtype"]["EDH"]["global_3d_dice"],

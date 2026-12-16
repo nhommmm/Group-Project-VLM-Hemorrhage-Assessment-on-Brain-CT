@@ -268,8 +268,9 @@ def build_nnunetv2_predict_cmd(
     trainer: str = "nnUNetTrainer",
     fold: str = "0",
     disable_tta: bool = False,
+    checkpoint_name: str = "checkpoint_final.pth",
 ) -> list[str]:
-    """Build canonical nnUNetv2_predict CLI command including explicit -tr <trainer>."""
+    """Build canonical nnUNetv2_predict CLI command including explicit -tr <trainer> and -chk <checkpoint>."""
     cmd = [
         "nnUNetv2_predict",
         "-i",
@@ -286,6 +287,8 @@ def build_nnunetv2_predict_cmd(
         trainer,
         "-f",
         str(fold),
+        "-chk",
+        str(checkpoint_name),
         "--save_probabilities",
     ]
     if disable_tta:
@@ -303,6 +306,7 @@ def _run_nnunetv2_predict_chunk(
     fold: str,
     disable_tta: bool,
     nnunet_images_tr: Path | None = None,
+    checkpoint_name: str = "checkpoint_final.pth",
 ) -> float:
     """Invoke nnUNetv2_predict on a small chunk of cases and return average latency per case."""
     results_env = os.environ.get("nnUNet_results")
@@ -341,6 +345,7 @@ def _run_nnunetv2_predict_chunk(
             trainer=trainer,
             fold=fold,
             disable_tta=disable_tta,
+            checkpoint_name=checkpoint_name,
         )
 
         t0 = time.perf_counter()

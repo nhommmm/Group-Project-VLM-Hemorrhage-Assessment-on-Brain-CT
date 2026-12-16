@@ -18,10 +18,14 @@ for _p in (TOOLS_SRC, TOOLS_SCRIPTS):
 from benchmark_p1_p2_p3 import build_patient_stratified_folds  # noqa: E402
 from eval_baseline_val_nb import CLS_LABEL_NAMES, prob_to_logit  # noqa: E402
 from eval_phase3b1_3d_ensemble import (  # noqa: E402
+    LOCKED_NNUNET_CHECKPOINT,
     _fit_logit_any_gate,
     build_arg_parser,
+    build_nnunetv2_predict_cmd,
     build_spatial_alignment_audit,
+    build_variant_configs,
     evaluate_variant_3d_with_logit_oof_sync,
+    evaluate_variants_across_modes,
     extract_slice_case_stats_from_probs,
     logit_threshold_sensitivity_sweep,
     probs_6zyx_to_3d_mask,
@@ -302,3 +306,115 @@ def test_spatial_alignment_audit_splits_bhsd_val_and_nb80() -> None:
     assert audit["z_profile_corr_nb80"]["count"] == 4
     assert audit["z_profile_corr_nb80"]["min"] == pytest.approx(-0.4)
     assert audit["z_profile_corr_nb80"]["median"] == pytest.approx(0.05)
+
+
+def test_pure_p5_only_and_oof_threshold_mode_both_pure_numpy() -> None:
+    """--pure-p5-only omits --p4-ckpt & Track B (0 P4 bias), and --oof-threshold-mode both scores both modes in 1 pass."""
+    parser = build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--out-dir",
+            "out_3b2",
+            "--pure-p5-only",
+            "--nnunet-images-tr",
+            "imagesTr",
+            "--trainer",
+            "nnUNetTrainer_500epochs_NBCalib",
+            "--min-cc-mm3-grid",
+            "0",
+            "50",
+            "--oof-threshold-mode",
+            "both",
+        ]
+    )
+    assert args.pure_p5_only is True
+    assert args.p4_ckpt is None
+    assert args.oof_threshold_mode == "both"
+    assert args.trainer == "nnUNetTrainer_500epochs_NBCalib"
+
+    vcs = build_variant_configs(min_cc_mm3_grid=[0.0, 50.0], ensemble_weights=[0.5, 0.65, 0.8], pure_p5_only=True)
+    assert [vc["id"] for vc in vcs] == ["TrackA_P5_voteoff_cc0", "TrackA_P5_voteoff_cc50"]
+    assert all(vc["weight_p5"] == 1.0 and vc["voting"] == "off" and vc["bias_warn"] is False for vc in vcs)
+
+    # Synthetic 30-case cohort (10 diseased + 20 NB) evaluated in pure NumPy across both OOF threshold modes.
+    records_by_variant: dict[str, list[dict]] = {vc["id"]: [] for vc in vcs}
+    cids = []
+    nbs = []
+    for i in range(30):
+        is_n = i >= 10
+        cid = f"ID_{'nb' if is_n else 'va'}{i:04d}_ID_s{i:04d}"
+        cids.append(cid)
+        nbs.append(is_n)
+        if not is_n:
+            ch = 1 + (i % 5)
+            p = _make_valid_softmax_6zyx((3, 8, 8), slice(1, 2), fg_ch=ch, fg_prob=0.95)
+            gt = np.argmax(p, axis=0).astype(np.uint8)
+            y_sl = np.zeros((3, 6), dtype=np.float32)
+            y_sl[1, 0] = 1.0
+            y_sl[1, 1] = 1.0 if ch == 1 else 0.0
+            y_ca = (np.max(y_sl, axis=0) > 0.5).astype(int)
+        else:
+            p = np.zeros((6, 3, 8, 8), dtype=np.float32)
+            p[0] = 1.0
+            if i == 29:
+                p[0, 1, 0:2, 0:2] = 0.45
+                p[5, 1, 0:2, 0:2] = 0.55
+            gt = None
+            y_sl = np.zeros((3, 6), dtype=np.float32)
+            y_ca = np.zeros(6, dtype=int)
+
+        for vc in vcs:
+            mask = probs_6zyx_to_3d_mask(p, voxel_vol_mm3=1.25, min_cc_mm3=vc["min_cc_mm3"], edh_sdh_voting="off")
+            st = extract_slice_case_stats_from_probs(p, mask)
+            records_by_variant[vc["id"]].append(
+                {
+                    "case_id": cid,
+                    "is_normal": is_n,
+                    "mask_zyx": mask,
+                    "gt_zyx": gt,
+                    "spacing_zyx": (5.0, 0.5, 0.5),
+                    "voxel_vol_mm3": 1.25,
+                    "y_case": y_ca,
+                    "y_slice": y_sl,
+                    "latency_s": 8.0,
+                    **st,
+                }
+            )
+
+    folds, _ = build_patient_stratified_folds(np.asarray(cids), np.asarray(nbs, dtype=bool), n_splits=5, seed=2026)
+    entries, best_entry, best_npz = evaluate_variants_across_modes(
+        variant_configs=vcs,
+        records_by_variant=records_by_variant,
+        folds=folds,
+        target_nb_spec=0.925,
+        oof_threshold_mode="both",
+    )
+    assert len(entries) == 4  # 2 min_cc variants x 2 OOF modes (nb_quantile, max_sens_spec)
+    vids = [e["variant_id"] for e in entries]
+    assert len(vids) == len(set(vids))  # every variant_id strictly unique in JSON/CSV/best_variant_id
+    assert set(vids) == {
+        "TrackA_P5_voteoff_cc0__nb_quantile",
+        "TrackA_P5_voteoff_cc0__max_sens_spec",
+        "TrackA_P5_voteoff_cc50__nb_quantile",
+        "TrackA_P5_voteoff_cc50__max_sens_spec",
+    }
+    assert {e["oof_threshold_mode"] for e in entries} == {"nb_quantile", "max_sens_spec"}
+    assert all(e["upstream_selection_bias_warning"] is False for e in entries)
+    assert all(len(e["fold_thresholds"]) == 5 for e in entries)
+    assert all(e["go_nogo_gates_phase3"]["dice_gate_basis"] == "exact" for e in entries)
+    assert best_entry is not None and best_entry["variant_id"] in vids
+    assert best_npz is not None and len(best_npz) == 30
+
+    # Verify nnUNetv2_predict command is strictly locked to -chk checkpoint_final.pth (never checkpoint_best.pth).
+    assert LOCKED_NNUNET_CHECKPOINT == "checkpoint_final.pth"
+    cmd = build_nnunetv2_predict_cmd(
+        input_dir=Path("in"),
+        output_dir=Path("out"),
+        dataset_id=501,
+        trainer="nnUNetTrainer_500epochs_NBCalib",
+        disable_tta=True,
+        checkpoint_name=LOCKED_NNUNET_CHECKPOINT,
+    )
+    assert "-chk" in cmd
+    assert cmd[cmd.index("-chk") + 1] == "checkpoint_final.pth"
+    assert "checkpoint_best.pth" not in cmd
