@@ -1,0 +1,7 @@
+variant_id,oof_threshold_mode,fold_threshold_std,bias_warn,raw_whole_dice,raw_edh_dice,raw_nb80_seg_spec,oof_whole_dice,oof_mae_ml,oof_edh_dice,oof_case_any_sens,oof_missed_count,oof_nb80_cls_spec,oof_nb80_seg_spec,oof_case_agree,oof_slice_agree,oof_case_kappa,latency_mean_s,all_9_gates_passed
+TrackA_P5_voteoff_cc0__nb_quantile,nb_quantile,0.5698,False,0.618855,0.279066,0.6375,0.618855,3.705761,0.279066,0.964286,1,0.9375,0.9375,1.0,1.0,1.0,9.8434,True
+TrackA_P5_voteoff_cc0__max_sens_spec,max_sens_spec,1.1108,False,0.618855,0.279066,0.6375,0.615619,3.717514,0.279249,0.928571,2,0.9625,0.9625,1.0,1.0,1.0,9.8434,True
+TrackA_P5_voteoff_cc50__nb_quantile,nb_quantile,0.5698,False,0.611983,0.279482,0.8125,0.611983,3.717396,0.279482,0.964286,1,0.9375,0.9375,1.0,1.0,1.0,9.8434,True
+TrackA_P5_voteoff_cc50__max_sens_spec,max_sens_spec,1.1108,False,0.611983,0.279482,0.8125,0.609739,3.727196,0.279482,0.928571,2,0.9625,0.9625,1.0,1.0,1.0,9.8434,True
+TrackA_P5_voteoff_cc100__nb_quantile,nb_quantile,0.5698,False,0.603832,0.280032,0.9,0.603832,3.761518,0.280032,0.928571,2,0.95,0.95,1.0,1.0,1.0,9.8434,True
+TrackA_P5_voteoff_cc100__max_sens_spec,max_sens_spec,1.1529,False,0.603832,0.280032,0.9,0.601589,3.771318,0.280032,0.892857,3,0.95,0.95,1.0,1.0,1.0,9.8434,False

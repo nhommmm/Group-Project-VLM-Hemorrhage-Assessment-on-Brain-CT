@@ -1,0 +1,531 @@
+{
+  "phase": "Phase 4 — Discrepancy & Uncertainty Alert + Block 5 VLM Handoff",
+  "source_npz": "C:\\Projects\\Block3\\artifacts\\phase3b2_pure_p5_500ep_nbcalib\\phase3b1_best_val_nb80_preds.npz",
+  "gate_mode": "frozen_single_tau",
+  "variant_id": "TrackA_P5_voteoff_cc0__nb_quantile",
+  "config_hash": "sha256:96c99372b2df5f2d0300ff25c8631179695ea6702dd8a6688ebe3440fd92011d",
+  "tau_logit": 3.3589,
+  "sigmoid_of_tau_logit_ref": 0.966395,
+  "test_csv_touched": false,
+  "total_cases": 108,
+  "bhsd_val_cases": 28,
+  "nb80_cases": 80,
+  "schema_v1_pass_count": 108,
+  "schema_v1_all_passed": true,
+  "single_tau_vs_oof_exact_matches": 108,
+  "arithmetic_integrity_all_exact": true,
+  "consistency_status_counts": {
+    "consistent": 108
+  },
+  "triage_priority_counts": {
+    "STAT_HIGH_CONFIDENCE": 29,
+    "URGENT_REVIEW_BORDERLINE": 7,
+    "ROUTINE_REVIEW_SUPPRESSED": 20,
+    "CLEAR_NORMAL": 52
+  },
+  "flag_counts": {
+    "cls_seg_conflict": {
+      "total": 0,
+      "bhsd_val": 0,
+      "nb80": 0
+    },
+    "borderline_gate_confidence": {
+      "total": 7,
+      "bhsd_val": 1,
+      "nb80": 6
+    },
+    "gate_suppressed_raw_lesion": {
+      "total": 24,
+      "bhsd_val": 0,
+      "nb80": 24
+    },
+    "micro_volume_finding": {
+      "total": 4,
+      "bhsd_val": 2,
+      "nb80": 2
+    }
+  },
+  "flagged_cases": {
+    "cls_seg_conflict": [],
+    "borderline_gate_confidence": [
+      {
+        "case_id": "ID_df935041_ID_32b8592d2c",
+        "cohort": "BHSD_Val",
+        "case_any_ich_logit": 4.3696,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.329074,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "EDH",
+          "SDH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_3335e964_ID_80d6f042a3",
+        "cohort": "NB80",
+        "case_any_ich_logit": 4.0257,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.082526,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "IVH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_738388c3_ID_9e761e10e5",
+        "cohort": "NB80",
+        "case_any_ich_logit": 4.0785,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.434751,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "EDH",
+          "SDH",
+          "IVH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_80ef001a_ID_a66b94d1d6",
+        "cohort": "NB80",
+        "case_any_ich_logit": 1.9335,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.169689,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_c852da6e_ID_6500537fb6",
+        "cohort": "NB80",
+        "case_any_ich_logit": 2.7673,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.234482,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_ddc7c3d6_ID_5789fc3e3a",
+        "cohort": "NB80",
+        "case_any_ich_logit": 3.1734,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.227922,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_fd6b75e4_ID_5fcef93296",
+        "cohort": "NB80",
+        "case_any_ich_logit": 2.1769,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.16938,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      }
+    ],
+    "gate_suppressed_raw_lesion": [
+      {
+        "case_id": "ID_1b3d5e46_ID_faaf75f364",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.6348,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.003106,
+        "raw_suppressed_subtypes": [
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_2375ba1c_ID_ae0af52003",
+        "cohort": "NB80",
+        "case_any_ich_logit": 1.4456,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.50861,
+        "raw_suppressed_subtypes": [
+          "EDH",
+          "SDH",
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_333ab3dc_ID_6fd10589a4",
+        "cohort": "NB80",
+        "case_any_ich_logit": 1.5295,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.101558,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_3907bc05_ID_4e21724869",
+        "cohort": "NB80",
+        "case_any_ich_logit": -0.8118,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.002694,
+        "raw_suppressed_subtypes": [
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_3c48ba20_ID_2e9e749dff",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.0409,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.000966,
+        "raw_suppressed_subtypes": [
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_3f05329f_ID_c45041db7d",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.4552,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.008345,
+        "raw_suppressed_subtypes": [
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_4afb22c6_ID_b93144a66e",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.6046,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.064198,
+        "raw_suppressed_subtypes": [
+          "IPH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_639764a0_ID_5a1fe75e1d",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.2041,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.001228,
+        "raw_suppressed_subtypes": [
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_7696f054_ID_5f96a72bca",
+        "cohort": "NB80",
+        "case_any_ich_logit": -0.2988,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.016689,
+        "raw_suppressed_subtypes": [
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_80ef001a_ID_a66b94d1d6",
+        "cohort": "NB80",
+        "case_any_ich_logit": 1.9335,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.169689,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_8a6fa59e_ID_8b4e08c15c",
+        "cohort": "NB80",
+        "case_any_ich_logit": -0.3167,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.024582,
+        "raw_suppressed_subtypes": [
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_96d951f6_ID_71a7754159",
+        "cohort": "NB80",
+        "case_any_ich_logit": -0.1652,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.035294,
+        "raw_suppressed_subtypes": [
+          "EDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_a0ac77af_ID_4c8fe18ab6",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.1742,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.054169,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_b2caaa5e_ID_7222e30312",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.1965,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.078658,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_c0c1d40d_ID_4044ac4447",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.0702,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.026226,
+        "raw_suppressed_subtypes": [
+          "IPH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_c51fc3e0_ID_2c574a808a",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.2677,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.050769,
+        "raw_suppressed_subtypes": [
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_c852da6e_ID_6500537fb6",
+        "cohort": "NB80",
+        "case_any_ich_logit": 2.7673,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.234482,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_cfc4cbb1_ID_c280cf7e83",
+        "cohort": "NB80",
+        "case_any_ich_logit": 1.6473,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.10848,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_ddc7c3d6_ID_5789fc3e3a",
+        "cohort": "NB80",
+        "case_any_ich_logit": 3.1734,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.227922,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IVH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_de67cb9b_ID_22d89c381a",
+        "cohort": "NB80",
+        "case_any_ich_logit": -0.4202,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.011003,
+        "raw_suppressed_subtypes": [
+          "SAH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_e638ea82_ID_c526711a4c",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.3201,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.005143,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_eb6ba320_ID_6092bc9c89",
+        "cohort": "NB80",
+        "case_any_ich_logit": -1.0532,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.002639,
+        "raw_suppressed_subtypes": [
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_f3ed0ab9_ID_b0e1f277eb",
+        "cohort": "NB80",
+        "case_any_ich_logit": 0.7613,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.043864,
+        "raw_suppressed_subtypes": [
+          "SDH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "ROUTINE_REVIEW_SUPPRESSED"
+      },
+      {
+        "case_id": "ID_fd6b75e4_ID_5fcef93296",
+        "cohort": "NB80",
+        "case_any_ich_logit": 2.1769,
+        "post_gate_any_ich": false,
+        "post_gate_total_vol_ml": 0.0,
+        "raw_suppressed_vol_ml": 0.16938,
+        "raw_suppressed_subtypes": [
+          "SDH",
+          "IPH"
+        ],
+        "post_gate_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      }
+    ],
+    "micro_volume_finding": [
+      {
+        "case_id": "ID_9ba3be10_ID_1c4e9f3c40",
+        "cohort": "BHSD_Val",
+        "case_any_ich_logit": 9.2614,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.122505,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "SDH",
+          "IPH"
+        ],
+        "triage_priority": "STAT_HIGH_CONFIDENCE"
+      },
+      {
+        "case_id": "ID_df935041_ID_32b8592d2c",
+        "cohort": "BHSD_Val",
+        "case_any_ich_logit": 4.3696,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.329074,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "EDH",
+          "SDH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_3335e964_ID_80d6f042a3",
+        "cohort": "NB80",
+        "case_any_ich_logit": 4.0257,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.082526,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "IVH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      },
+      {
+        "case_id": "ID_738388c3_ID_9e761e10e5",
+        "cohort": "NB80",
+        "case_any_ich_logit": 4.0785,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.434751,
+        "raw_suppressed_vol_ml": 0.0,
+        "raw_suppressed_subtypes": [],
+        "post_gate_subtypes": [
+          "EDH",
+          "SDH",
+          "IVH"
+        ],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      }
+    ]
+  }
+}

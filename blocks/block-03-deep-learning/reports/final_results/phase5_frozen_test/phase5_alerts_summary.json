@@ -1,0 +1,80 @@
+{
+  "phase": "Phase 5 — Frozen Test Set Phase 4 Alerts & VLM Handoff Summary",
+  "variant_id": "TrackA_P5_voteoff_cc0__nb_quantile",
+  "config_hash": "sha256:96c99372b2df5f2d0300ff25c8631179695ea6702dd8a6688ebe3440fd92011d",
+  "tau_logit": 3.3589,
+  "sigmoid_of_tau_logit_ref": 0.966395,
+  "total_cases": 30,
+  "schema_v1_pass_count": 30,
+  "schema_v1_all_passed": true,
+  "consistency_status_counts": {
+    "consistent": 30
+  },
+  "triage_priority_counts": {
+    "STAT_HIGH_CONFIDENCE": 27,
+    "URGENT_REVIEW_BORDERLINE": 1,
+    "ROUTINE_REVIEW_SUPPRESSED": 0,
+    "CLEAR_NORMAL": 2
+  },
+  "flag_counts": {
+    "cls_seg_conflict": {
+      "total": 0
+    },
+    "borderline_gate_confidence": {
+      "total": 1
+    },
+    "gate_suppressed_raw_lesion": {
+      "total": 0
+    },
+    "micro_volume_finding": {
+      "total": 2
+    }
+  },
+  "flagged_cases": {
+    "cls_seg_conflict": [],
+    "borderline_gate_confidence": [
+      {
+        "case_id": "ID_f335b6db_ID_d180629430",
+        "case_any_ich_logit": 4.6735,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 13.212253,
+        "raw_suppressed_vol_ml": 0.0,
+        "post_gate_subtypes": [
+          "EDH",
+          "SDH"
+        ],
+        "raw_suppressed_subtypes": [],
+        "triage_priority": "URGENT_REVIEW_BORDERLINE"
+      }
+    ],
+    "gate_suppressed_raw_lesion": [],
+    "micro_volume_finding": [
+      {
+        "case_id": "ID_a9fe41fd_ID_ba000cea10",
+        "case_any_ich_logit": 5.5586,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.452734,
+        "raw_suppressed_vol_ml": 0.0,
+        "post_gate_subtypes": [
+          "SAH",
+          "IVH"
+        ],
+        "raw_suppressed_subtypes": [],
+        "triage_priority": "STAT_HIGH_CONFIDENCE"
+      },
+      {
+        "case_id": "ID_acaa9bd1_ID_02fe96388e",
+        "case_any_ich_logit": 9.432,
+        "post_gate_any_ich": true,
+        "post_gate_total_vol_ml": 0.483547,
+        "raw_suppressed_vol_ml": 0.0,
+        "post_gate_subtypes": [
+          "SAH",
+          "IVH"
+        ],
+        "raw_suppressed_subtypes": [],
+        "triage_priority": "STAT_HIGH_CONFIDENCE"
+      }
+    ]
+  }
+}
