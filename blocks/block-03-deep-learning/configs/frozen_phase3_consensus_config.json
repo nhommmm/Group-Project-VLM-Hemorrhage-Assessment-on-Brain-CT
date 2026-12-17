@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0",
+  "phase": "Phase 3B-2 -> Phase 4/5 (Frozen)",
+  "frozen_date": "2026-12-17",
+  "variant_id": "TrackA_P5_voteoff_cc0__nb_quantile",
+  "model": {
+    "trainer": "nnUNetTrainer_500epochs_NBCalib",
+    "plans": "nnUNetResEncUNetMPlans",
+    "configuration": "3d_fullres",
+    "dataset_id": 501,
+    "fold": 0,
+    "checkpoint_name": "checkpoint_final.pth",
+    "use_tta": false,
+    "pure_p5_only": true,
+    "upstream_p4_bias": false
+  },
+  "postprocessing": {
+    "edh_voting_enabled": false,
+    "min_cc_mm3": 0.0
+  },
+  "sync_gate": {
+    "gate_space": "logit",
+    "gate_score_source": "dir_a_top20_any_ich",
+    "oof_threshold_mode": "nb_quantile",
+    "quantile_method": "higher",
+    "target_nb_spec": 0.925,
+    "logit_eps": 1e-05,
+    "tau_logit": 3.3589,
+    "sigmoid_of_tau_logit": 0.966395,
+    "jensen_inequality_note": "Strictly apply gate in logit space (case_any_ich_logit >= tau_logit = 3.3589). Do NOT use mean_oof_eff_prob_threshold (0.961505) due to Jensen's inequality; sigmoid_of_tau_logit (0.966395) is informational reference only."
+  },
+  "phase4_alert_thresholds": {
+    "borderline_logit_half_width": 1.5,
+    "borderline_logit_range": [
+      1.8589,
+      4.8589
+    ],
+    "micro_volume_ml_threshold": 0.5,
+    "selection_basis": "Fixed from 108-case Val+NB80 audit (0 test.csv tuning)."
+  },
+  "spatial_and_label_contract": {
+    "coordinate_system": "LAS",
+    "slice_indexing": "0-based (matches case_slice_ptr)",
+    "cls_label_names": [
+      "Any_ICH",
+      "EDH",
+      "SDH",
+      "SAH",
+      "IPH",
+      "IVH"
+    ],
+    "seg_channel_names": [
+      "Background",
+      "EDH",
+      "IPH",
+      "IVH",
+      "SAH",
+      "SDH"
+    ]
+  },
+  "val108_verified_metrics": {
+    "cohort": "28 BHSD Val + 80 NB80 (0 test.csv cases)",
+    "whole_ich_dice_3d": 0.618855,
+    "volume_mae_ml": 3.705761,
+    "edh_global_3d_dice": 0.279066,
+    "edh_median_present_dice": 0.7371,
+    "case_any_ich_sensitivity": 0.964286,
+    "missed_diseased_count": 1,
+    "missed_diseased_case_ids": [
+      "ID_db89259c_ID_2c20aff0f9"
+    ],
+    "nb80_cls_specificity": 0.9375,
+    "nb80_seg_specificity": 0.9375,
+    "case_exact_agreement": 1.0,
+    "slice_exact_agreement": 1.0,
+    "case_macro_kappa": 1.0,
+    "latency_mean_s": 9.8434,
+    "all_9_gates_passed": true
+  }
+}
