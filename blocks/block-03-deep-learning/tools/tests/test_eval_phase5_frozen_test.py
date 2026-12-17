@@ -389,19 +389,197 @@ def test_phase5_checksum_count_and_las_affine_guards(tmp_path: Path) -> None:
     staged_nii = nib.load(str(staged_dir / "ID_lps01_ID_s01_0000.nii.gz"))
     assert "".join(nib.aff2axcodes(staged_nii.affine)) == "LAS"
 
-    # 4. Pred-vs-image affine mismatch must raise ValueError.
+    # 4. Pred-vs-image affine mismatch must still raise ValueError (hard guard preserved).
     cid0 = "ID_te0001_ID_s0001"
     bad_pred_nii = nib.load(str(pred_dir / f"{cid0}.nii.gz"))
     shifted_aff = bad_pred_nii.affine.copy()
     shifted_aff[0, 3] += 5.0
     nib.save(nib.Nifti1Image(np.asarray(bad_pred_nii.dataobj), shifted_aff), str(pred_dir / f"{cid0}.nii.gz"))
-    with pytest.raises(ValueError, match="affine mismatch"):
+    with pytest.raises(ValueError, match="predicted mask affine mismatch"):
         evaluate_phase5_frozen_test(
             confirm_one_shot=True,
             out_dir=tmp_path / "out_bad_aff",
             pred_dir=pred_dir,
             test_manifest=manifest_path,
             raw_bhsd_dir=raw_bhsd,
+            verify_test_checksum=False,
+            train_manifest=None,
+            tier1_train_manifest=None,
+            val_manifest=None,
+            nb_val_manifest=None,
+        )
+
+
+def test_phase5_gt_header_gantry_tilt_warning_vs_hard_gt_guards(tmp_path: Path) -> None:
+    """Verify BHSD GT sform/qform gantry-tilt/origin header diff (~0.387) logs structured warning
+    without crashing, while GT shape, flipped axcodes, and large zoom mismatch remain hard ValueErrors."""
+    # A. Benign BHSD GT header discrepancy (gantry-tilt shear + origin offset ~0.387, exact shape/LAS/zooms).
+    manifest_ok, raw_ok, pred_ok = _build_synthetic_test_cohort(tmp_path / "bhsd_gt_warn")
+    cid0 = "ID_te0001_ID_s0001"
+    gt_path0 = raw_ok / "ground truths" / f"{cid0}.nii.gz"
+    img_nii0 = nib.load(str(raw_ok / "images" / f"{cid0}.nii.gz"))
+    gt_nii0 = nib.load(str(gt_path0))
+
+    # Build a LAS GT header with mild CT gantry-tilt shear + origin diff (~0.387) preserving exact zooms (0.5, 0.5, 5.0).
+    theta = np.deg2rad(4.4)  # sin(4.4 deg) * 5.0 mm ~= 0.3836 mm shear on Z-column!
+    tilted_aff = img_nii0.affine.copy()
+    tilted_aff[1, 2] = 5.0 * np.sin(theta)
+    tilted_aff[2, 2] = 5.0 * np.cos(theta)
+    tilted_aff[2, 3] += 0.387144
+    gt_tilted = nib.Nifti1Image(np.asarray(gt_nii0.dataobj, dtype=np.uint8), tilted_aff)
+    gt_tilted.set_sform(tilted_aff, code=1)
+    gt_tilted.set_qform(img_nii0.affine, code=1)
+    gt_tilted.header.set_zooms(img_nii0.header.get_zooms()[:3])
+    assert "".join(nib.aff2axcodes(gt_tilted.affine)) == "LAS"
+    nib.save(gt_tilted, str(gt_path0))
+
+    out_warn = tmp_path / "out_gt_warn"
+    summary = evaluate_phase5_frozen_test(
+        confirm_one_shot=True,
+        out_dir=out_warn,
+        pred_dir=pred_ok,
+        test_manifest=manifest_ok,
+        raw_bhsd_dir=raw_ok,
+        verify_test_checksum=False,
+        train_manifest=None,
+        tier1_train_manifest=None,
+        val_manifest=None,
+        nb_val_manifest=None,
+    )
+    sum_j = _strict_json_loads((out_warn / "phase5_test_summary.json").read_text(encoding="utf-8"))
+    sa = sum_j["spatial_alignment_audit"]
+    assert sa["gt_affine_header_warning_count"] == 1
+    assert len(sa["gt_affine_header_warnings"]) == 1
+    w0 = sa["gt_affine_header_warnings"][0]
+    assert w0["case_id"] == cid0
+    assert w0["max_affine_diff"] == pytest.approx(0.387144, abs=1e-4)
+    assert w0["max_rot_shear_diff"] > 0.3
+    assert w0["max_origin_diff"] == pytest.approx(0.387144, abs=1e-4)
+    assert w0["max_zoom_diff"] <= 1e-4
+    assert w0["img_axcodes"] == ["L", "A", "S"]
+    assert w0["gt_axcodes"] == ["L", "A", "S"]
+    assert w0["shape_match"] is True
+    for k in ("img_sform_code", "gt_sform_code", "img_qform_code", "gt_qform_code"):
+        assert isinstance(w0[k], int)
+    md = (out_warn / "phase5_test_report.md").read_text(encoding="utf-8")
+    assert "gt_affine_header_warnings = 1" in md
+    assert summary["alerts_overview"]["schema_v1_all_passed"] is True
+
+    # B. Hard guard 1: GT shape mismatch MUST raise ValueError.
+    manifest_sh, raw_sh, pred_sh = _build_synthetic_test_cohort(tmp_path / "bad_gt_shape")
+    bad_shape_gt = np.zeros((16, 16, 6), dtype=np.uint8)
+    _write_las_nifti(raw_sh / "ground truths" / f"{cid0}.nii.gz", bad_shape_gt)
+    with pytest.raises(ValueError, match="GT shape mismatch"):
+        evaluate_phase5_frozen_test(
+            confirm_one_shot=True,
+            out_dir=tmp_path / "out_bad_gt_shape",
+            pred_dir=pred_sh,
+            test_manifest=manifest_sh,
+            raw_bhsd_dir=raw_sh,
+            verify_test_checksum=False,
+            train_manifest=None,
+            tier1_train_manifest=None,
+            val_manifest=None,
+            nb_val_manifest=None,
+        )
+
+    # C. Hard guard 2: GT flipped axcodes (RAS vs LAS image) MUST raise ValueError.
+    manifest_ax, raw_ax, pred_ax = _build_synthetic_test_cohort(tmp_path / "bad_gt_ax")
+    ras_aff = np.diag([0.5, 0.5, 5.0, 1.0])
+    ras_gt = nib.Nifti1Image(np.zeros((16, 16, 4), dtype=np.uint8), ras_aff)
+    assert "".join(nib.aff2axcodes(ras_gt.affine)) == "RAS"
+    nib.save(ras_gt, str(raw_ax / "ground truths" / f"{cid0}.nii.gz"))
+    with pytest.raises(ValueError, match="GT axcodes orientation mismatch"):
+        evaluate_phase5_frozen_test(
+            confirm_one_shot=True,
+            out_dir=tmp_path / "out_bad_gt_ax",
+            pred_dir=pred_ax,
+            test_manifest=manifest_ax,
+            raw_bhsd_dir=raw_ax,
+            verify_test_checksum=False,
+            train_manifest=None,
+            tier1_train_manifest=None,
+            val_manifest=None,
+            nb_val_manifest=None,
+        )
+
+    # A2. Realistic ~20-deg CT gantry-tilt on 5.0 mm slices: XY zooms match (0.5, 0.5),
+    #     oblique Z step = 5.0 / cos(20 deg) ~= 5.3209 mm (z_diff ~= 0.3209 mm / 6.42%, cos_sim ~= 0.9397)
+    #     -> MUST NOT crash, MUST log z_zoom_diff_mm & z_zoom_rel_diff in gt_affine_header_warnings.
+    manifest_tilt, raw_tilt, pred_tilt = _build_synthetic_test_cohort(tmp_path / "bhsd_gt_tilt20")
+    gt_path_t = raw_tilt / "ground truths" / f"{cid0}.nii.gz"
+    img_nii_t = nib.load(str(raw_tilt / "images" / f"{cid0}.nii.gz"))
+    gt_nii_t = nib.load(str(gt_path_t))
+    tilt_rad = np.deg2rad(20.0)
+    z_oblique = 5.0 / np.cos(tilt_rad)  # ~5.320889 mm
+    tilt20_aff = img_nii_t.affine.copy()
+    tilt20_aff[1, 2] = z_oblique * np.sin(tilt_rad)  # ~1.81985 mm shear
+    tilt20_aff[2, 2] = 5.0  # orthogonal slice spacing = 5.0 mm
+    gt_tilt20 = nib.Nifti1Image(np.asarray(gt_nii_t.dataobj, dtype=np.uint8), tilt20_aff)
+    gt_tilt20.set_sform(tilt20_aff, code=1)
+    gt_tilt20.set_qform(img_nii_t.affine, code=1)
+    gt_tilt20.header.set_zooms((0.5, 0.5, float(z_oblique)))
+    assert "".join(nib.aff2axcodes(gt_tilt20.affine)) == "LAS"
+    nib.save(gt_tilt20, str(gt_path_t))
+
+    out_tilt20 = tmp_path / "out_gt_tilt20"
+    evaluate_phase5_frozen_test(
+        confirm_one_shot=True,
+        out_dir=out_tilt20,
+        pred_dir=pred_tilt,
+        test_manifest=manifest_tilt,
+        raw_bhsd_dir=raw_tilt,
+        verify_test_checksum=False,
+        train_manifest=None,
+        tier1_train_manifest=None,
+        val_manifest=None,
+        nb_val_manifest=None,
+    )
+    sum_t20 = _strict_json_loads((out_tilt20 / "phase5_test_summary.json").read_text(encoding="utf-8"))
+    sa_t20 = sum_t20["spatial_alignment_audit"]
+    assert sa_t20["gt_affine_header_warning_count"] == 1
+    wt = sa_t20["gt_affine_header_warnings"][0]
+    assert wt["case_id"] == cid0
+    assert wt["z_zoom_diff_mm"] == pytest.approx(z_oblique - 5.0, abs=1e-3)
+    assert wt["z_zoom_rel_diff"] == pytest.approx((z_oblique - 5.0) / 5.0, abs=1e-3)
+    assert wt["min_axis_cos_sim"] == pytest.approx(np.cos(tilt_rad), abs=1e-3)
+    assert wt["shape_match"] is True
+
+    # D1. Hard guard 3a: GT in-plane (X, Y) voxel zoom mismatch (> 1%) MUST raise ValueError.
+    manifest_xy, raw_xy, pred_xy = _build_synthetic_test_cohort(tmp_path / "bad_gt_xy_zoom")
+    _write_las_nifti(
+        raw_xy / "ground truths" / f"{cid0}.nii.gz",
+        np.zeros((16, 16, 4), dtype=np.uint8),
+        zooms=(0.52, 0.5, 5.0),  # +4% on X (> 1%)
+    )
+    with pytest.raises(ValueError, match=r"in-plane \(X,Y\) voxel zooms mismatch"):
+        evaluate_phase5_frozen_test(
+            confirm_one_shot=True,
+            out_dir=tmp_path / "out_bad_gt_xy_zoom",
+            pred_dir=pred_xy,
+            test_manifest=manifest_xy,
+            raw_bhsd_dir=raw_xy,
+            verify_test_checksum=False,
+            train_manifest=None,
+            tier1_train_manifest=None,
+            val_manifest=None,
+            nb_val_manifest=None,
+        )
+
+    # D2. Hard guard 3b: GT Z-axis voxel zoom mismatch (> 15%, e.g. 5.0 mm vs 6.5 mm) MUST raise ValueError.
+    manifest_zm, raw_zm, pred_zm = _build_synthetic_test_cohort(tmp_path / "bad_gt_zoom")
+    _write_las_nifti(
+        raw_zm / "ground truths" / f"{cid0}.nii.gz",
+        np.zeros((16, 16, 4), dtype=np.uint8),
+        zooms=(0.5, 0.5, 6.5),
+    )
+    with pytest.raises(ValueError, match="Z-axis voxel zoom mismatch"):
+        evaluate_phase5_frozen_test(
+            confirm_one_shot=True,
+            out_dir=tmp_path / "out_bad_gt_zoom",
+            pred_dir=pred_zm,
+            test_manifest=manifest_zm,
+            raw_bhsd_dir=raw_zm,
             verify_test_checksum=False,
             train_manifest=None,
             tier1_train_manifest=None,

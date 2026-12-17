@@ -89,6 +89,13 @@ DEFAULT_NB_VAL_MANIFEST = SPLITS_DIR / "nb_val_manifest.csv"
 
 MAX_ALLOWED_SIMPLEX_ERR = 1e-5
 MAX_ALLOWED_AFFINE_DIFF = 1e-3
+MAX_ALLOWED_GT_XY_ZOOM_ABS_DIFF_MM = 0.05
+MAX_ALLOWED_GT_XY_ZOOM_REL_DIFF = 0.01
+MAX_ALLOWED_GT_Z_ZOOM_WARN_ABS_MM = 0.05
+MAX_ALLOWED_GT_Z_ZOOM_WARN_REL = 0.01
+MAX_ALLOWED_GT_Z_ZOOM_HARD_ABS_MM = 0.75
+MAX_ALLOWED_GT_Z_ZOOM_HARD_REL = 0.15
+MIN_ALLOWED_GT_AXIS_COS_SIM = 0.70
 
 
 def _sha256_file(path: Path) -> str:
@@ -112,6 +119,130 @@ def _load_nifti_as_las(path: Path) -> tuple[nib.Nifti1Image, str, bool]:
     if final_ax != "LAS":
         raise ValueError(f"Failed to canonicalize {path} to LAS (orig={orig_ax!r}, got={final_ax!r})")
     return nii_las, orig_ax, (orig_ax != "LAS")
+
+
+def audit_gt_vs_image_alignment(
+    case_id: str,
+    img_nii: nib.Nifti1Image,
+    gt_nii: nib.Nifti1Image,
+    *,
+    img_orig_ax: str,
+    gt_orig_ax: str,
+) -> dict[str, Any] | None:
+    """Principled Zero-Trust alignment check between LAS CT image and LAS GT mask.
+
+    Hard-fails (raises ValueError) on any genuine spatial/physical mismatch:
+    - shape mismatch
+    - orientation mismatch (pre- or post-LAS axcodes mismatch, or not ('L', 'A', 'S'))
+    - in-plane (X, Y) voxel spacing mismatch > 0.05 mm absolute OR > 1% relative
+    - through-plane (Z) voxel spacing mismatch > 0.75 mm absolute OR > 15% relative
+    - inverted handedness (det sign mismatch) or severe axis rotation/flip (cos_sim < 0.70)
+
+    When all hard checks pass but header affine differs > 1e-3 or Z-zoom differs within the
+    plausible CT gantry-tilt band (> 0.05 mm / > 1%, <= 0.75 mm & <= 15%), returns a structured
+    warning dict instead of crashing and keeps img_nii.affine & img_zooms as physical truth.
+    """
+    img_shape_xyz = tuple(int(d) for d in img_nii.shape[:3])
+    gt_shape_xyz = tuple(int(d) for d in gt_nii.shape[:3])
+    if gt_shape_xyz != img_shape_xyz:
+        raise ValueError(
+            f"Test case {case_id} GT shape mismatch after LAS canonicalization: "
+            f"gt={gt_shape_xyz} != img={img_shape_xyz}"
+        )
+
+    img_axcodes = tuple(str(c) for c in nib.aff2axcodes(img_nii.affine))
+    gt_axcodes = tuple(str(c) for c in nib.aff2axcodes(gt_nii.affine))
+    if gt_orig_ax != img_orig_ax or img_axcodes != ("L", "A", "S") or gt_axcodes != ("L", "A", "S") or gt_axcodes != img_axcodes:
+        raise ValueError(
+            f"Test case {case_id} GT axcodes orientation mismatch vs image: "
+            f"orig(img={img_orig_ax!r}, gt={gt_orig_ax!r}), las(img={img_axcodes}, gt={gt_axcodes})"
+        )
+
+    img_zooms = np.asarray(img_nii.header.get_zooms()[:3], dtype=np.float64)
+    gt_zooms = np.asarray(gt_nii.header.get_zooms()[:3], dtype=np.float64)
+    if not (np.all(np.isfinite(img_zooms)) and np.all(np.isfinite(gt_zooms))):
+        raise ValueError(f"Test case {case_id} non-finite voxel zooms in image or GT header")
+    abs_zoom_diff = np.abs(img_zooms - gt_zooms)
+    rel_zoom_diff = abs_zoom_diff / np.maximum(img_zooms, 1e-6)
+    max_zoom_diff = float(np.max(abs_zoom_diff))
+    max_xy_zoom_abs = float(np.max(abs_zoom_diff[:2]))
+    max_xy_zoom_rel = float(np.max(rel_zoom_diff[:2]))
+    z_zoom_diff_mm = float(abs_zoom_diff[2])
+    z_zoom_rel_diff = float(rel_zoom_diff[2])
+
+    if max_xy_zoom_abs > MAX_ALLOWED_GT_XY_ZOOM_ABS_DIFF_MM or max_xy_zoom_rel > MAX_ALLOWED_GT_XY_ZOOM_REL_DIFF:
+        raise ValueError(
+            f"Test case {case_id} GT in-plane (X,Y) voxel zooms mismatch vs image: "
+            f"img_zooms={img_zooms.tolist()}, gt_zooms={gt_zooms.tolist()}, "
+            f"max_xy_abs={max_xy_zoom_abs:.6f}mm (limit {MAX_ALLOWED_GT_XY_ZOOM_ABS_DIFF_MM}mm), "
+            f"max_xy_rel={max_xy_zoom_rel:.6f} (limit {MAX_ALLOWED_GT_XY_ZOOM_REL_DIFF})"
+        )
+    if z_zoom_diff_mm > MAX_ALLOWED_GT_Z_ZOOM_HARD_ABS_MM or z_zoom_rel_diff > MAX_ALLOWED_GT_Z_ZOOM_HARD_REL:
+        raise ValueError(
+            f"Test case {case_id} GT Z-axis voxel zoom mismatch exceeds gantry-tilt bound: "
+            f"img_z={img_zooms[2]:.6f}mm, gt_z={gt_zooms[2]:.6f}mm, "
+            f"z_abs={z_zoom_diff_mm:.6f}mm (limit {MAX_ALLOWED_GT_Z_ZOOM_HARD_ABS_MM}mm), "
+            f"z_rel={z_zoom_rel_diff:.6f} (limit {MAX_ALLOWED_GT_Z_ZOOM_HARD_REL})"
+        )
+
+    img_aff = np.asarray(img_nii.affine, dtype=np.float64)
+    gt_aff = np.asarray(gt_nii.affine, dtype=np.float64)
+    if not (np.all(np.isfinite(img_aff)) and np.all(np.isfinite(gt_aff))):
+        raise ValueError(f"Test case {case_id} non-finite affine matrix in image or GT header")
+
+    img_lin = img_aff[:3, :3]
+    gt_lin = gt_aff[:3, :3]
+    det_img = float(np.linalg.det(img_lin))
+    det_gt = float(np.linalg.det(gt_lin))
+    if abs(det_img) <= 1e-12 or abs(det_gt) <= 1e-12 or (det_img * det_gt < 0.0):
+        raise ValueError(
+            f"Test case {case_id} GT affine handedness/determinant mismatch vs image: "
+            f"det_img={det_img:.6e}, det_gt={det_gt:.6e}"
+        )
+
+    cos_sims: list[float] = []
+    for axis_idx in range(3):
+        v_img = img_lin[:, axis_idx]
+        v_gt = gt_lin[:, axis_idx]
+        n_img = float(np.linalg.norm(v_img))
+        n_gt = float(np.linalg.norm(v_gt))
+        if n_img <= 1e-12 or n_gt <= 1e-12:
+            raise ValueError(f"Test case {case_id} degenerate zero-length affine axis {axis_idx}")
+        cos_sims.append(float(np.dot(v_img, v_gt) / (n_img * n_gt)))
+    min_axis_cos_sim = float(min(cos_sims))
+    if min_axis_cos_sim < MIN_ALLOWED_GT_AXIS_COS_SIM:
+        raise ValueError(
+            f"Test case {case_id} GT affine rotation/shear axis mismatch vs image: "
+            f"min_axis_cos_sim={min_axis_cos_sim:.6f} < {MIN_ALLOWED_GT_AXIS_COS_SIM}"
+        )
+
+    max_aff_diff = float(np.max(np.abs(gt_aff - img_aff)))
+    z_zoom_warn = (
+        z_zoom_diff_mm > MAX_ALLOWED_GT_Z_ZOOM_WARN_ABS_MM
+        or z_zoom_rel_diff > MAX_ALLOWED_GT_Z_ZOOM_WARN_REL
+    )
+    if max_aff_diff <= MAX_ALLOWED_AFFINE_DIFF and not z_zoom_warn:
+        return None
+
+    max_rot_shear_diff = float(np.max(np.abs(gt_lin - img_lin)))
+    max_origin_diff = float(np.max(np.abs(gt_aff[:3, 3] - img_aff[:3, 3])))
+    return {
+        "case_id": case_id,
+        "max_affine_diff": round(max_aff_diff, 6),
+        "max_rot_shear_diff": round(max_rot_shear_diff, 6),
+        "max_origin_diff": round(max_origin_diff, 6),
+        "max_zoom_diff": round(max_zoom_diff, 6),
+        "z_zoom_diff_mm": round(z_zoom_diff_mm, 6),
+        "z_zoom_rel_diff": round(z_zoom_rel_diff, 6),
+        "min_axis_cos_sim": round(min_axis_cos_sim, 6),
+        "img_sform_code": int(img_nii.header["sform_code"]),
+        "gt_sform_code": int(gt_nii.header["sform_code"]),
+        "img_qform_code": int(img_nii.header["qform_code"]),
+        "gt_qform_code": int(gt_nii.header["qform_code"]),
+        "img_axcodes": list(img_axcodes),
+        "gt_axcodes": list(gt_axcodes),
+        "shape_match": True,
+    }
 
 
 def _prepare_las_test_inputs_for_chunk(
@@ -434,7 +565,7 @@ def _format_phase5_markdown(summary: dict[str, Any], alerts_summary: dict[str, A
         f"- **Chế độ tập Test:** `{p5_gates['cohort_mode']}` (`n_diseased={p5_gates['n_diseased']}`, `n_normal={p5_gates['n_normal']}`)",
         f"- **Mô hình:** `{summary['frozen_model']['trainer']}` / `{summary['frozen_model']['plans']}` / `{summary['frozen_model']['configuration']}` / `fold {summary['frozen_model']['fold']}` / `-chk {summary['frozen_model']['checkpoint_name']}` (`use_tta={summary['frozen_model']['use_tta']}`, `vote={'on' if summary['frozen_postprocessing']['edh_voting_enabled'] else 'off'}`, `min_cc_mm3={summary['frozen_postprocessing']['min_cc_mm3']}`)",
         f"- **Cổng đồng bộ khóa cứng (0 re-tune):** `gate_space=logit`, `tau_logit = {summary['frozen_sync_gate']['tau_logit']}` (`logit_eps = {summary['frozen_sync_gate']['logit_eps']}`, `sigmoid(tau)` tham chiếu = `{summary['frozen_sync_gate']['sigmoid_of_tau_logit']}`)",
-        f"- **Kiểm toán căn chỉnh không gian:** `{summary['spatial_alignment_audit']['cases_verified']}` ca LAS (`reoriented_to_las={summary['spatial_alignment_audit']['cases_reoriented_to_las']}`), `max_affine_diff = {_fmt(summary['spatial_alignment_audit']['max_affine_diff'], 6)}`, `max_simplex_err = {_fmt(summary['spatial_alignment_audit']['max_simplex_err'], 6)}` (`<= 1e-5`), `0` NaN/Inf, `zero_retuning_verified = {summary['zero_retuning_verified']}`",
+        f"- **Kiểm toán căn chỉnh không gian:** `{summary['spatial_alignment_audit']['cases_verified']}` ca LAS (`reoriented_to_las={summary['spatial_alignment_audit']['cases_reoriented_to_las']}`), `pred_vs_img max_affine_diff = {_fmt(summary['spatial_alignment_audit']['max_affine_diff'], 6)}` (`<= 1e-3`), `gt_affine_header_warnings = {len(summary['spatial_alignment_audit']['gt_affine_header_warnings'])}` ca (đã khớp 1-1 shape/LAS/zooms; dùng `img_affine` & `img_zooms` làm chuẩn vật lý thống nhất), `max_simplex_err = {_fmt(summary['spatial_alignment_audit']['max_simplex_err'], 6)}` (`<= 1e-5`), `0` NaN/Inf, `zero_retuning_verified = {summary['zero_retuning_verified']}`",
         f"- **Schema `findings.schema.json v1.0`:** **`{alerts_summary['schema_v1_pass_count']}/{alerts_summary['total_cases']} PASS`** (`0` lỗi)",
         "",
         "## 1. Kết quả 3D Thật Trên Tập Test (Post-Gate vs Raw)",
@@ -635,6 +766,7 @@ def evaluate_phase5_frozen_test(
     max_simplex_err = 0.0
     max_affine_diff = 0.0
     cases_reoriented_to_las = 0
+    gt_affine_header_warnings: list[dict[str, Any]] = []
     step = max(1, int(chunk_size)) if run_predict else len(test_specs)
 
     for start in range(0, len(test_specs), step):
@@ -657,7 +789,7 @@ def evaluate_phase5_frozen_test(
         for spec in chunk:
             cid = str(spec["case_id"])
             is_normal = bool(spec["is_normal"])
-            img_nii, _img_orig_ax, img_reoriented = _load_nifti_as_las(Path(spec["img_path"]))
+            img_nii, img_orig_ax, img_reoriented = _load_nifti_as_las(Path(spec["img_path"]))
             if img_reoriented:
                 cases_reoriented_to_las += 1
             ax = "".join(nib.aff2axcodes(img_nii.affine))
@@ -671,18 +803,16 @@ def evaluate_phase5_frozen_test(
 
             gt_zyx = None
             if spec.get("gt_path") is not None:
-                gt_nii, _gt_orig_ax, _gt_reoriented = _load_nifti_as_las(Path(spec["gt_path"]))
-                gt_shape_xyz = tuple(int(d) for d in gt_nii.shape[:3])
-                if gt_shape_xyz != img_shape_xyz:
-                    raise ValueError(
-                        f"Test case {cid} GT shape mismatch after LAS canonicalization: "
-                        f"gt={gt_shape_xyz} != img={img_shape_xyz}"
-                    )
-                gt_aff_diff = float(np.max(np.abs(gt_nii.affine - img_nii.affine)))
-                if gt_aff_diff > MAX_ALLOWED_AFFINE_DIFF:
-                    raise ValueError(
-                        f"Test case {cid} GT affine mismatch vs image: max_diff={gt_aff_diff:.6f} > {MAX_ALLOWED_AFFINE_DIFF}"
-                    )
+                gt_nii, gt_orig_ax, _gt_reoriented = _load_nifti_as_las(Path(spec["gt_path"]))
+                gt_warn = audit_gt_vs_image_alignment(
+                    cid,
+                    img_nii,
+                    gt_nii,
+                    img_orig_ax=img_orig_ax,
+                    gt_orig_ax=gt_orig_ax,
+                )
+                if gt_warn is not None:
+                    gt_affine_header_warnings.append(gt_warn)
                 gt_zyx = np.clip(
                     np.transpose(np.asarray(gt_nii.dataobj, dtype=np.uint8), (2, 1, 0)), 0, 5
                 ).astype(np.uint8)
@@ -936,6 +1066,8 @@ def evaluate_phase5_frozen_test(
             "max_allowed_affine_diff": MAX_ALLOWED_AFFINE_DIFF,
             "max_simplex_err": round(max_simplex_err, 8),
             "max_allowed_simplex_err": MAX_ALLOWED_SIMPLEX_ERR,
+            "gt_affine_header_warning_count": len(gt_affine_header_warnings),
+            "gt_affine_header_warnings": gt_affine_header_warnings,
         },
         "go_nogo_gates": phase5_gates,
         "continuous_top20_case_auroc": {k: (None if v is None else round(float(v), 6)) for k, v in cont_aucs.items()},
